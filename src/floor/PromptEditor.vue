@@ -76,9 +76,6 @@ const tag = ref(props.content.tag);
 const nl = ref(props.content.nl);
 const negative = ref(props.content.negative);
 const size = ref<Orientation>(props.content.size);
-const characters = ref<ImageCharacterPrompt[]>(
-  props.content.characters.map(character => ({ ...character })),
-);
 
 /**
  * 当前渠道的画幅锁(null = 未锁,见 settings.ts 的 activeOrientationLock)。
@@ -100,14 +97,7 @@ const draft = computed<ImageTagContent>(() => ({
   tag: oneLine(tag.value),
   nl: oneLine(nl.value),
   negative: oneLine(negative.value),
-  characters: characters.value
-    .map(character => ({
-      name: oneLine(character.name),
-      tag: oneLine(character.tag),
-      nl: oneLine(character.nl),
-    }))
-    // 与 parseImageTagContent 同口径:name/tag 缺一条即丢弃(空行不落进正文)
-    .filter(character => character.name && character.tag),
+  characters: props.content.characters.map(character => ({ ...character })),
   size: size.value,
 }));
 
@@ -136,10 +126,10 @@ const dirty = computed(() => {
   );
 });
 
-/** 校验:tag 必填 + 全字段禁含子标签字面量(口径与 AI 侧同一份)。 */
+/** 校验:tag 与自然语言不能同时为空 + 全字段禁含子标签字面量(口径与 AI 侧同一份)。 */
 const error = computed(() => {
   const next = draft.value;
-  if (!next.tag) return '画面 tag 不能为空';
+  if (!next.tag && !next.nl) return '画面 tag 与自然语言不能同时为空';
   const fields: Array<[string, string]> = [
     ['画面 tag', next.tag],
     ['自然语言', next.nl],
@@ -178,17 +168,8 @@ watch(
     nl.value = next.nl;
     negative.value = next.negative;
     size.value = next.size;
-    characters.value = next.characters.map(character => ({ ...character }));
   },
 );
-
-function addCharacter(): void {
-  characters.value.push({ name: '', tag: '', nl: '' });
-}
-
-function removeCharacter(index: number): void {
-  characters.value.splice(index, 1);
-}
 
 function apply(regenerate: boolean): void {
   if (!canApply.value) return;
@@ -289,7 +270,7 @@ onBeforeUnmount(() => {
       </p>
 
       <div class="bbi-modal-field">
-        <span class="bbi-modal-label">画面 tag(danbooru 短 tag,逗号分隔)</span>
+        <span class="bbi-modal-label">画面 tag(danbooru 短 tag,逗号分隔;纯自然语言方案可留空)</span>
         <BbiTextarea
           v-model="tag"
           class="bbi-prompt-area"
@@ -301,12 +282,12 @@ onBeforeUnmount(() => {
       </div>
 
       <div class="bbi-modal-field">
-        <span class="bbi-modal-label">自然语言(可留空;部分后端/模型用得到)</span>
+        <span class="bbi-modal-label">自然语言(纯自然语言或混合方案必填;纯标签方案可留空)</span>
         <BbiTextarea
           v-model="nl"
           class="bbi-prompt-area"
-          :rows="2"
-          :max-rows="10"
+          :rows="3"
+          :max-rows="12"
           placeholder="A girl standing by the classroom window at sunset."
         />
       </div>
@@ -353,44 +334,6 @@ onBeforeUnmount(() => {
           当前渠道已锁定{{ lockedSize === 'portrait' ? '竖屏' : '横屏' }},出图一律按此方向;
           想按每张图各自的方向出,到「渠道」页尺寸旁改回「自动」。
         </span>
-      </div>
-
-      <div class="bbi-modal-field">
-        <span class="bbi-modal-label">
-          角色提示词(多角色;仅 NAI 后端发送)
-        </span>
-        <div v-for="(character, index) in characters" :key="index" class="bbi-char-row">
-          <input
-            v-model="character.name"
-            class="bbi-input bbi-char-name"
-            type="text"
-            placeholder="角色名"
-          />
-          <input
-            v-model="character.tag"
-            class="bbi-input bbi-char-tag"
-            type="text"
-            placeholder="tag(如 girl, black hair)"
-          />
-          <input
-            v-model="character.nl"
-            class="bbi-input bbi-char-nl"
-            type="text"
-            placeholder="自然语言(可空)"
-          />
-          <button
-            class="bbi-icon-mini"
-            type="button"
-            title="删除这个角色"
-            @click="removeCharacter(index)"
-          >
-            <Icon name="trash" />
-          </button>
-        </div>
-        <button class="bbi-btn bbi-btn-sm bbi-char-add" type="button" @click="addCharacter">
-          <Icon name="plus" /> 添加角色
-        </button>
-        <span class="bbi-field-hint">角色名与 tag 都填了才会生效,留空的行保存时自动丢弃。</span>
       </div>
 
       <!-- 改提示词会换 promptHash 桶,而 stale 态只显示最新一张、翻页器不出现。

@@ -227,7 +227,7 @@ export function applyCharRefs(
     const entry = byName.get(name);
     if (entry) {
       if (mode === 'nl' && entry.nl.trim()) return entry.nl.trim();
-      return joinEntryTag(entry);
+      return joinEntryTag(entry) || entry.nl.trim();
     }
     if (!seen.has(name)) {
       seen.add(name);

@@ -2,6 +2,7 @@ import { validateComicLayout, type ComicLayout } from '@/backends/mossLayout';
 import { normalizeOrientation, type Orientation } from '@/backends/size';
 import type { TargetSegment } from '@/autoTag/clean';
 import { FORBIDDEN_SUBTAG, serializeImageTag } from '@/st/imageTagRegex';
+import type { ComfyPromptMode } from '@/state/settings';
 import {
   CHAR_TAG_FIELDS,
   type CharTagField,
@@ -182,6 +183,7 @@ export function parseImagePlan(
   segments: TargetSegment[],
   minImages: number,
   maxImages: number,
+  promptMode: ComfyPromptMode = 'tag',
 ): ImagePlan {
   const parsed = parseObject(raw);
   if (!Array.isArray(parsed.images)) throw new Error('AI破甲失败或掉格式');
@@ -204,10 +206,18 @@ export function parseImagePlan(
     if (sourceLine === undefined) {
       throw new Error(`images[${index}].position=${position} 不在目标正文可选位置中`);
     }
-    // 兼容模型按旧协议/习惯返回 prompt 键的情况
-    const tag = sanitizeContent(entry.tag ?? entry.prompt, 'tag', index);
-    if (!tag) throw new Error(`images[${index}].tag 不能为空`);
-    const nl = sanitizeContent(entry.nl, 'nl', index);
+    let tag = '';
+    let nl = '';
+    if (promptMode === 'nl') {
+      // 纯自然语言模式:接受 nl / prompt / description，丢弃任何模型顺手写出的 tag 键
+      nl = sanitizeContent(entry.nl ?? entry.prompt ?? entry.description, 'nl', index);
+      if (!nl) throw new Error(`images[${index}].nl 不能为空`);
+    } else {
+      // 兼容模型按旧协议/习惯返回 prompt 键的情况
+      tag = sanitizeContent(entry.tag ?? entry.prompt, 'tag', index);
+      if (!tag) throw new Error(`images[${index}].tag 不能为空`);
+      nl = sanitizeContent(entry.nl, 'nl', index);
+    }
     const negative = sanitizeContent(entry.negative ?? entry.negative_prompt, 'negative', index);
     const characters = sanitizeCharacters(entry.characters, index);
     // 兼容模型按习惯返回 orientation / aspect 键
@@ -314,13 +324,13 @@ function parseChanges(raw: unknown, positions: Map<string, number>): CharChange[
       o.fields && typeof o.fields === 'object' && !Array.isArray(o.fields)
         ? (o.fields as Record<string, unknown>)
         : null;
-    if (field === 'new') {
-      const parsedFields = fields ? parseNewFields(fields) : null;
-      if (!parsedFields) continue;
-      value = parsedFields;
-    }
     const nl = typeof o.nl === 'string' ? o.nl.trim() : '';
     const reason = typeof o.reason === 'string' ? o.reason.trim() : '';
+    if (field === 'new') {
+      const parsedFields = fields ? parseNewFields(fields) : null;
+      if (!parsedFields && !nl) continue;
+      value = parsedFields ?? '';
+    }
     if (!value && !nl) continue;
     out.push({ name, field, value, nl: nl || undefined, reason, position, sourceLine });
   }

@@ -104,50 +104,80 @@ export const charTagBaseNames = reactive<Set<string>>(new Set());
 let baseEntries: CharTagEntry[] = [];
 
 /**
- * 全局角色库(跨聊天)的条目来源,由 globalCharTags.ts 启动时注入。
- * 走注入而不是 import:全局模块要用这里的 normalize/CRUD,直接互转会成模块环。
+ * 全局角色库(跨聊天)与角色卡角色库(同卡跨聊天)的条目来源,由对应模块启动时注入。
+ * 走注入而不是 import:全局/角色卡模块要用这里的 normalize/CRUD,直接互转会成模块环。
  */
 let globalCharTagSource: () => CharTagEntry[] = () => [];
+let cardCharTagSource: () => CharTagEntry[] = () => [];
+let beforeCharTagHydrateHook: () => void = () => {};
 
 export function setGlobalCharTagSource(provider: () => CharTagEntry[]): void {
   globalCharTagSource = provider;
 }
 
+export function setCardCharTagSource(provider: () => CharTagEntry[]): void {
+  cardCharTagSource = provider;
+}
+
+export function setBeforeCharTagHydrate(hook: () => void): void {
+  beforeCharTagHydrateHook = hook;
+}
+
 /**
- * 派生种子 = 本聊天基线 + 全局库补同名空缺(本聊天同名条目优先,即「本聊天覆盖全局」)。
+ * 派生种子 = 本聊天基线 > 本角色卡库 > 全局库(同优先级按前盖后)。
  */
 export function mergeCharTagSeed(
   chatBaseEntries: CharTagEntry[],
   globalEntries: CharTagEntry[],
+  cardEntries: CharTagEntry[] = [],
 ): CharTagEntry[] {
-  if (!globalEntries.length) return chatBaseEntries;
-  const chatNames = new Set(chatBaseEntries.map(entry => entry.name));
-  return [...chatBaseEntries, ...globalEntries.filter(entry => !chatNames.has(entry.name))];
+  if (!globalEntries.length && !cardEntries.length) return chatBaseEntries;
+  const seen = new Set(chatBaseEntries.map(entry => entry.name));
+  const out = [...chatBaseEntries];
+  for (const entry of cardEntries) {
+    if (!seen.has(entry.name)) {
+      seen.add(entry.name);
+      out.push(entry);
+    }
+  }
+  for (const entry of globalEntries) {
+    if (!seen.has(entry.name)) {
+      seen.add(entry.name);
+      out.push(entry);
+    }
+  }
+  return out;
 }
 
 /**
- * 锁定名集:全局库里有、且本聊天基线没有同名条目的角色。
- * AI 的 changes 对锁定名一律无效——全局条目只由用户手动维护,tag 有问题用户自己改。
+ * 锁定名集:角色卡库或全局库里有、且本聊天基线没有同名条目的角色。
+ * AI 的 changes 对锁定名一律无效——角色卡与全局条目只由用户手动维护;
  * 本聊天手动建同名条目即移出锁定(用户明确要的「本聊天覆盖」,AI 可照常变更它)。
  */
 export function computeLockedCharTagNames(
   chatBaseEntries: CharTagEntry[],
   globalEntries: CharTagEntry[],
+  cardEntries: CharTagEntry[] = [],
 ): Set<string> {
-  if (!globalEntries.length) return new Set();
+  if (!globalEntries.length && !cardEntries.length) return new Set();
   const chatNames = new Set(chatBaseEntries.map(entry => entry.name));
-  return new Set(
-    globalEntries.filter(entry => !chatNames.has(entry.name)).map(entry => entry.name),
-  );
+  const locked = new Set<string>();
+  for (const entry of cardEntries) {
+    if (!chatNames.has(entry.name)) locked.add(entry.name);
+  }
+  for (const entry of globalEntries) {
+    if (!chatNames.has(entry.name)) locked.add(entry.name);
+  }
+  return locked;
 }
 
 function mergedSeedEntries(): CharTagEntry[] {
-  return mergeCharTagSeed(baseEntries, globalCharTagSource());
+  return mergeCharTagSeed(baseEntries, globalCharTagSource(), cardCharTagSource());
 }
 
-/** 当前生效的锁定名集(全局 ⊖ 本聊天基线)。 */
+/** 当前生效的锁定名集((角色卡 ∪ 全局) ⊖ 本聊天基线)。 */
 export function lockedCharTagNames(): ReadonlySet<string> {
-  return computeLockedCharTagNames(baseEntries, globalCharTagSource());
+  return computeLockedCharTagNames(baseEntries, globalCharTagSource(), cardCharTagSource());
 }
 
 export function emptyCharFields(): Record<CharTagField, string> {
@@ -211,12 +241,13 @@ function normalizeEntry(raw: unknown): CharTagEntry | null {
   const fields = normalizeFields(value.fields);
   const legacyTags = typeof value.tags === 'string' ? value.tags.trim() : '';
   const rawTag = typeof value.raw === 'string' ? value.raw.trim() : legacyTags;
-  if (!rawTag && charFieldsEmpty(fields)) return null;
+  const nl = typeof value.nl === 'string' ? value.nl.trim() : '';
+  if (!rawTag && !nl && charFieldsEmpty(fields)) return null;
   return {
     name,
     fields,
     raw: rawTag,
-    nl: typeof value.nl === 'string' ? value.nl.trim() : '',
+    nl,
     source: value.source === 'book' || value.source === 'ai' ? value.source : 'manual',
     desc: typeof value.desc === 'string' ? value.desc : '',
     history: normalizeHistory(value.history),
@@ -256,13 +287,14 @@ function normalizeAutoOp(raw: unknown): CharTagAutoOp | null {
   if (value.kind === 'new') {
     const fields = normalizeFields(value.fields);
     const rawTag = typeof value.raw === 'string' ? value.raw.trim() : '';
-    if (!rawTag && charFieldsEmpty(fields)) return null;
+    const nl = typeof value.nl === 'string' ? value.nl.trim() : '';
+    if (!rawTag && !nl && charFieldsEmpty(fields)) return null;
     return {
       kind: 'new',
       name,
       fields,
       raw: rawTag,
-      nl: typeof value.nl === 'string' ? value.nl.trim() : '',
+      nl,
       source: value.source === 'book' ? 'book' : 'ai',
       desc: typeof value.desc === 'string' ? value.desc : '',
       reason: typeof value.reason === 'string' ? value.reason : '',
@@ -358,7 +390,7 @@ export function applyCharTagOps(
       pushHistory(entry, {
         field: 'new',
         from: '',
-        to: buildEntryTag(entry),
+        to: buildEntryTag(entry) || entry.nl,
         reason: op.reason,
         floor,
         at: op.at,
@@ -423,6 +455,8 @@ export function recomputeCharTags(): void {
 }
 
 export function hydrateCharTags(): void {
+  // 确保切换聊天时先刷新 activeCard 与角色卡角色库，再执行首次重算（不依赖监听器注册顺序）
+  beforeCharTagHydrateHook();
   const raw = getContext()?.chatMetadata?.[META_KEY];
   // v2 的整库快照无法可靠反推来源楼层,迁移时作为基线保留,避免丢用户现有数据。
   baseEntries = normalizeCharTagStore(raw);
@@ -498,7 +532,7 @@ export function upsertCharTag(
   opts: UpsertOptions = {},
 ): boolean {
   const name = entry.name.trim();
-  if (!name || !buildEntryTag(entry)) return false;
+  if (!name || (!buildEntryTag(entry) && !entry.nl.trim())) return false;
   const previous = findCharTag(oldName ?? name);
   const next: CharTagEntry = {
     name,

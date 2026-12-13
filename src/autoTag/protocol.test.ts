@@ -423,3 +423,50 @@ describe('comic plan parsing', () => {
     expect(parseImageTagContent(tags[0]).layout).toEqual(plan.images[0].layout);
   });
 });
+
+describe('pure natural language mode (nl)', () => {
+  it('requires nl, discards stray tag, and accepts prompt/description aliases', () => {
+    const raw = JSON.stringify({
+      images: [
+        { position: 'P1', tag: '1girl, ignore_me', nl: '雨夜站在窗边的银发少女。', size: 'portrait' },
+        { position: 'P2', description: '夕阳下的红发剑士。', size: 'landscape' },
+      ],
+      changes: [],
+    });
+    const plan = parseImagePlanWithRange(raw, segments, 0, 4, 'nl');
+    expect(plan.images).toHaveLength(2);
+    expect(plan.images[0]).toMatchObject({ position: 'P1', tag: '', nl: '雨夜站在窗边的银发少女。' });
+    expect(plan.images[1]).toMatchObject({ position: 'P2', tag: '', nl: '夕阳下的红发剑士。', size: 'landscape' });
+
+    expect(() =>
+      parseImagePlanWithRange('{"images":[{"position":"P1","tag":"only tag"}]}', segments, 0, 2, 'nl'),
+    ).toThrow('images[0].nl 不能为空');
+  });
+
+  it('preserves field:"new" changes that provide nl without danbooru fields', () => {
+    const raw = JSON.stringify({
+      images: [{ position: 'P1', nl: '银发红瞳少女在窗边。' }],
+      changes: [
+        {
+          name: '小雪',
+          field: 'new',
+          nl: '银色长发、红色眼眸、白色连衣裙的少女。',
+          position: 'P1',
+          reason: '首次出场',
+        },
+      ],
+    });
+    const plan = parseImagePlanWithRange(raw, segments, 0, 2, 'nl');
+    expect(plan.changes).toEqual([
+      {
+        name: '小雪',
+        field: 'new',
+        value: '',
+        nl: '银色长发、红色眼眸、白色连衣裙的少女。',
+        reason: '首次出场',
+        position: 'P1',
+        sourceLine: 0,
+      },
+    ]);
+  });
+});

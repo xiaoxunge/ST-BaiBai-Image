@@ -452,8 +452,6 @@ async function runForFloor(floor: number, opts: RunOptions = {}): Promise<void> 
         // (直接 let 会被 TS 收窄成 null:闭包内的赋值控制流分析看不见。)
         const parsed: { plan: ImagePlan | null } = { plan: null };
         const validate = (raw: string) => {
-          // 漫画不受张数上下限约束(页数由 AI 按内容定),只要求至少一页。
-          // 选段的张数交给 assignFocusImages 按组核对,解析时先不卡(多出的那张可能正是某组要的)
           const candidate = profile.comic
             ? parseComicPlan(raw, preparedTarget.segments)
             : parseImagePlan(
@@ -461,19 +459,10 @@ async function runForFloor(floor: number, opts: RunOptions = {}): Promise<void> 
                 preparedTarget.segments,
                 focusGroups ? 0 : promptOptions.minImages,
                 focusGroups ? Number.MAX_SAFE_INTEGER : promptOptions.maxImages,
+                profile.promptMode,
               );
           if (focusGroups) {
             candidate.images = assignFocusImages(candidate.images, focusGroups, profile.comic);
-          }
-          // 单槽重写忽略本次 changes,不校验建档 nl —— 校验它会为一份会被丢弃的
-          // changes 白白消耗重试次数。NAI 关了自然语言时协议不要 nl,也就不验。
-          if (
-            !slot &&
-            profile.naiCharPrompts &&
-            profile.nl &&
-            candidate.changes.some(change => change.field === 'new' && !change.nl?.trim())
-          ) {
-            throw new Error('NAI 4.5/V5 建档必须附带 nl 外貌描述');
           }
           parsed.plan = candidate;
         };
@@ -545,12 +534,13 @@ async function runForFloor(floor: number, opts: RunOptions = {}): Promise<void> 
     // @占位符按正文位置替换：变化前图片用旧档，变化位置及之后用新档。
     const unknownNames = new Set<string>();
     for (const image of plan.images) {
-      // 协议只要 tag 时,模型照写的 nl 一律丢掉(ComfyUI 关自然语言同一口径):
-      // 留着它就会照常发送,开关等于没关。渠道锁了方向则统一改记锁定值——出图本就按锁走,
-      // 这里只是让 tag 里记的方向与实际画幅一致。
+      // 协议只要 tag 时,模型照写的 nl 一律丢掉;纯自然语言模式则丢弃任何残余 tag。
       if (!profile.nl) {
         image.nl = '';
         for (const character of image.characters) character.nl = '';
+      }
+      if (profile.promptMode === 'nl') {
+        image.tag = '';
       }
       if (profile.lockedSize) image.size = profile.lockedSize;
       if (image.layout) {
@@ -561,15 +551,18 @@ async function runForFloor(floor: number, opts: RunOptions = {}): Promise<void> 
         );
         continue;
       }
-      const tagRes = applyPositionedCharRefs(
-        image.tag,
-        anchors.entries,
-        effectiveOps,
-        image.sourceLine,
-        'tag',
-        lockedNames,
-      );
-      if (tagRes.text) image.tag = tagRes.text;
+      if (image.tag) {
+        const tagRes = applyPositionedCharRefs(
+          image.tag,
+          anchors.entries,
+          effectiveOps,
+          image.sourceLine,
+          'tag',
+          lockedNames,
+        );
+        if (tagRes.text) image.tag = tagRes.text;
+        for (const n of tagRes.unknown) unknownNames.add(n);
+      }
       if (image.nl) {
         const nlRes = applyPositionedCharRefs(
           image.nl,
@@ -606,7 +599,6 @@ async function runForFloor(floor: number, opts: RunOptions = {}): Promise<void> 
           for (const n of charNl.unknown) unknownNames.add(n);
         }
       }
-      for (const n of tagRes.unknown) unknownNames.add(n);
     }
     if (unknownNames.size) {
       // 模型认为这是角色、却没给它建档 —— 该角色在图里将完全没有外貌。

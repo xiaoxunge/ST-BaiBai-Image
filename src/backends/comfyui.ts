@@ -132,7 +132,7 @@ export function renderWorkflowTemplate(template: string, values: ComfyTemplateVa
 
   const unsupported = [...found].filter(name => !SUPPORTED_PLACEHOLDERS.has(name));
   if (unsupported.length) throw new ComfyUIError(`工作流含暂不支持的占位符：${unsupported.map(x => `%${x}%`).join('、')}`);
-  if (!found.has('prompt')) throw new ComfyUIError('工作流中缺少 %prompt% 占位符');
+  if (!found.has('prompt') && !found.has('nl')) throw new ComfyUIError('工作流中缺少 %prompt% 或 %nl% 占位符');
 
   const needsSize = found.has('width') || found.has('height');
   if (needsSize && !(values.width && values.height)) {
@@ -140,10 +140,14 @@ export function renderWorkflowTemplate(template: string, values: ComfyTemplateVa
   }
 
   const seed = values.seed ?? randomSeed();
+  const rawPrompt = values.prompt.trim();
+  const rawNl = (values.nl ?? '').trim();
+  const resolvedPrompt = rawPrompt || rawNl;
+  const resolvedNl = rawNl || (!found.has('prompt') ? rawPrompt : '');
   return replacePlaceholders(workflow, {
-    prompt: values.prompt,
+    prompt: resolvedPrompt,
     negative_prompt: values.negative_prompt ?? '',
-    nl: values.nl ?? '',
+    nl: resolvedNl,
     width: values.width ?? 0,
     height: values.height ?? 0,
     seed,
@@ -482,7 +486,7 @@ export async function generateComfyImage(
   hooks?: ComfyProgressHooks,
 ): Promise<ComfyImageResult> {
   if (!conn.url.trim()) throw new ComfyUIError('请先填写 ComfyUI 服务地址');
-  if (!values.prompt.trim()) throw new ComfyUIError('正向提示词不能为空');
+  if (!values.prompt.trim() && !(values.nl ?? '').trim()) throw new ComfyUIError('正向提示词不能为空');
   // 按方向取渠道配置里的尺寸;解析不出就传空,由 renderWorkflowTemplate 决定是报错还是无视
   // (工作流没用 %width%/%height% 时,尺寸配错了也不该妨碍出图)
   const size = values.width && values.height

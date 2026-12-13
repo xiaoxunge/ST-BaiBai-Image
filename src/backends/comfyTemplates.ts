@@ -143,10 +143,10 @@ export const COMFY_TEMPLATES: Record<ComfySimpleTemplateId, ComfyTemplateMeta> =
     landscapeSize: '1344×768',
     defaults: { steps: 28, cfg: 4, sampler: 'euler', scheduler: 'simple', guidance: 1, shift: 3 },
   },
-  // 漫画模型:吃的不是 tag 而是 layout JSON(backends/mossLayout.ts),选它的方案恒为漫画类型
+  // MOSS-Image:既可用于插画(纯自然语言),也可用于漫画(layout JSON)
   moss: {
     id: 'moss',
-    label: 'MOSS-Image(漫画)',
+    label: 'MOSS-Image',
     modelKind: 'unet',
     modelLabel: '模型',
     vaeRequired: true,

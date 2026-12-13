@@ -5,6 +5,7 @@ import { bindFloorHydration } from '@/floor/hydrate';
 import { injectMenuButton } from '@/menu';
 import { registerPublicInterface } from '@/public/register';
 import { bindActiveCardSync } from '@/state/activeCard';
+import { initCardCharTags } from '@/state/cardCharTags';
 import { bindCharTagSync } from '@/state/charTags';
 import { initGlobalCharTags } from '@/state/globalCharTags';
 import { hydrateSettings } from '@/state/settings';
@@ -97,8 +98,9 @@ async function hydrateWhenReady(attempt = 0) {
   if ((window as unknown as { SillyTavern?: { getContext?: unknown } }).SillyTavern?.getContext) {
     try {
       await hydrateSettings();
-      // 全局库必须在 bindCharTagSync 之前初始化:首次重算就要把全局条目合进派生库
+      // 全局库与角色卡库必须在 bindCharTagSync 之前初始化:首次重算就要把各层条目合进派生库
       initGlobalCharTags();
+      initCardCharTags();
       bindActiveCardSync();
       bindCharTagSync();
       ensureImageTagRegexRegistered();

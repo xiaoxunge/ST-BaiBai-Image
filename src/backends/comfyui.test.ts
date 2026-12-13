@@ -365,4 +365,18 @@ describe('generateComfyImage 简易模式', () => {
     await expect(generateComfyImage(conn, { prompt: '1girl' })).rejects.toThrow('模型');
     expect(fetchMock).not.toHaveBeenCalled();
   });
+
+  it('自定义工作流仅含 %nl% 或仅含 %prompt% 时都能接收纯自然语言输入', async () => {
+    const nlOnlyWorkflow = JSON.stringify({
+      '1': { class_type: 'CLIPTextEncode', inputs: { text: '%nl%' } },
+    });
+    const renderedNl = renderWorkflowTemplate(nlOnlyWorkflow, { prompt: '', nl: '月夜下的红衣剑士' });
+    expect((renderedNl['1'] as { inputs: { text: string } }).inputs.text).toBe('月夜下的红衣剑士');
+
+    const promptOnlyWorkflow = JSON.stringify({
+      '1': { class_type: 'CLIPTextEncode', inputs: { text: '%prompt%' } },
+    });
+    const renderedPrompt = renderWorkflowTemplate(promptOnlyWorkflow, { prompt: '', nl: '月夜下的红衣剑士' });
+    expect((renderedPrompt['1'] as { inputs: { text: string } }).inputs.text).toBe('月夜下的红衣剑士');
+  });
 });

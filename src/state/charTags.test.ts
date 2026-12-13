@@ -237,4 +237,42 @@ describe('global library merge & lock', () => {
     expect(deriveCharTags(base, chat, chat.length, new Set(['玩家']))[0].fields.hair).toBe('short black hair');
     expect(deriveCharTags(base, chat)[0].fields.hair).toBe('long red hair');
   });
+
+  it('三层合并与锁定: 本聊天 > 本角色卡 > 全局，纯自然语言建档条目合法', () => {
+    const globalList = [
+      globalEntry('全局A', { hair: 'black' }),
+      globalEntry('同名角', { hair: 'global hair' }),
+    ];
+    const cardList = [
+      globalEntry('卡角B', { hair: 'silver' }),
+      globalEntry('同名角', { hair: 'card hair' }),
+    ];
+    const chatList = [globalEntry('聊天C', { hair: 'blonde' })];
+
+    const merged = mergeCharTagSeed(chatList, globalList, cardList);
+    expect(merged.map(e => [e.name, e.fields.hair])).toEqual([
+      ['聊天C', 'blonde'],
+      ['卡角B', 'silver'],
+      ['同名角', 'card hair'],
+      ['全局A', 'black'],
+    ]);
+
+    const locked = computeLockedCharTagNames(chatList, globalList, cardList);
+    expect([...locked].sort()).toEqual(['全局A', '卡角B', '同名角']);
+
+    // 纯自然语言条目(空 fields 与 empty raw,仅非空 nl)通过建档与标准化校验
+    const nlOnlyOp = createCharTagNewOp({
+      name: '自然语言角',
+      fields: emptyCharFields(),
+      raw: '',
+      nl: '银色长发、红色眼眸的少女。',
+      source: 'ai',
+      desc: '',
+    });
+    expect(nlOnlyOp).not.toBeNull();
+    const out = applyCharTagOps([], [nlOnlyOp!], 1);
+    expect(out).toHaveLength(1);
+    expect(out[0].nl).toBe('银色长发、红色眼眸的少女。');
+    expect(out[0].history[0].to).toBe('银色长发、红色眼眸的少女。');
+  });
 });

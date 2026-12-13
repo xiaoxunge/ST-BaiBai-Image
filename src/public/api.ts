@@ -1,12 +1,12 @@
 import type { ImageCharacterPrompt } from '@/autoTag/protocol';
 import { normalizeOrientation } from '@/backends/size';
-import { NaiError } from '@/backends/nai';
 import { ComfyUIError } from '@/backends/comfyui';
 import { activeTagKind, backendStatus, decideSeed, generateImage, type BackendStatus } from '@/generate';
 import type { GenerationMeta } from '@/generationMeta';
 import { saveExternalImage } from '@/floor/storage';
 import { getContext } from '@/st/context';
 import { serializeImageTag } from '@/st/imageTagRegex';
+import { cardCharTagLib } from '@/state/cardCharTags';
 import {
   buildEntryTag,
   charTagLib,
@@ -14,6 +14,7 @@ import {
   lockedCharTagNames,
   type CharTagEntry,
 } from '@/state/charTags';
+import { globalCharTagLib } from '@/state/globalCharTags';
 import { PLUGIN_VERSION } from '@/version';
 import {
   PUBLIC_API_VERSION,
@@ -109,22 +110,19 @@ export function toPublicError(error: unknown): PublicError {
   if (error instanceof Error && error.name === 'AbortError') {
     return publicError('aborted', message || '已取消');
   }
-  // NaiError 带 status:429/408 是限流(能重试),其余 4xx/5xx 是后端错
-  if (error instanceof NaiError) {
-    const status = error.status;
-    if (status === 429 || status === 408) return publicError('rate_limited', message);
-    return publicError('backend_error', message);
-  }
   if (error instanceof ComfyUIError) return publicError('backend_error', message);
-  // 兜底也看一眼文案:上面两个 instanceof 在同 bundle 内是可靠的,但内部还有别处抛的
-  // 纯 Error(如 uploadUserImage 的 ImageStoreError),它们没有 status 可看
+  // 兜底也看一眼文案:内部纯 Error 没有 status 可看
   if (/\b429\b|限流|rate limit/i.test(message)) return publicError('rate_limited', message);
   return publicError('backend_error', message || '生成失败');
 }
 
 /* —— 角色列表 —— */
 
-function toPublicCharacter(entry: CharTagEntry, locked: ReadonlySet<string>): PublicCharacter {
+function toPublicCharacter(
+  entry: CharTagEntry,
+  locked: ReadonlySet<string>,
+  globalOnlyNames: ReadonlySet<string>,
+): PublicCharacter {
   return {
     name: entry.name,
     // tag 用 buildEntryTag 现算,不自己拼:它是「字段 → tag 串」的唯一口径
@@ -133,9 +131,8 @@ function toPublicCharacter(entry: CharTagEntry, locked: ReadonlySet<string>): Pu
     fields: { ...entry.fields },
     nl: entry.nl,
     source: entry.source,
-    // 锁定名 = 全局库有、本聊天没同名覆盖。这正是「全局条目」的判据
-    // (见 charTags.ts computeLockedCharTagNames),不必另立标记
-    scope: locked.has(entry.name) ? 'global' : 'chat',
+    // 公开接口 v1 契约只有 'global' | 'chat':仅纯全局条目报 'global',角色卡库与本聊天报 'chat'
+    scope: locked.has(entry.name) && globalOnlyNames.has(entry.name) ? 'global' : 'chat',
     desc: entry.desc,
     // history 刻意不给:50 条变更记录对第三方无用,而**给出去就删不掉了**
     // (删字段要升 apiVersion)。真有人要,日后加个 options 开关即可。
@@ -150,13 +147,17 @@ export function getCharacters(options: GetCharactersOptions = {}): PublicCharact
   // 指定楼层走快照重放(那一楼当时的档案);否则用现成的响应式库
   const entries = floor === undefined ? charTagLib.entries : charTagsBeforeFloor(floor);
   const locked = lockedCharTagNames();
+  const cardNames = new Set(cardCharTagLib.entries.map(e => e.name));
+  const globalOnlyNames = new Set(
+    globalCharTagLib.entries.filter(e => !cardNames.has(e.name)).map(e => e.name),
+  );
   return {
     apiVersion: PUBLIC_API_VERSION,
     pluginVersion: PLUGIN_VERSION,
     revision,
     floor: floor ?? null,
     // map 出的对象已是新建的普通对象(fields 也展开过),不含 reactive 代理
-    characters: entries.map(entry => toPublicCharacter(entry, locked)),
+    characters: entries.map(entry => toPublicCharacter(entry, locked, globalOnlyNames)),
   };
 }
 
@@ -270,8 +271,7 @@ export async function generate(
   const size = normalizeOrientation(request.size);
   const seed = decideSeed(status.backend, request.seed);
 
-  // NAI 要过并发闸门,可能先排一会儿队;ComfyUI 直接发,队列在服务端
-  report({ phase: status.backend === 'nai' ? 'queued' : 'generating' });
+  report({ phase: 'generating' });
 
   let output;
   try {

@@ -1,14 +1,20 @@
 <script setup lang="ts">
-import BbiSelect from '@/components/BbiSelect.vue';
 import BbiTextarea from '@/components/BbiTextarea.vue';
 import ConfirmDialog from '@/components/ConfirmDialog.vue';
 import Icon from '@/components/Icon.vue';
 import ModalMask from '@/components/ModalMask.vue';
-import NaiPreciseRefPanel, { type CardAvatarSlot } from '@/pages/backend/panels/NaiPreciseRefPanel.vue';
 import { generateCharTags } from '@/autoTag/charAnchors';
 import { readBookMemory } from '@/autoTag/bookMemory';
-import { naiPreciseRefCaps } from '@/backends/nai';
-import { cardAvatarUrl } from '@/backends/preciseRefStore';
+import { activeCard, refreshActiveCard } from '@/state/activeCard';
+import {
+  cardCharTagLib,
+  copyCardCharTagToChat,
+  promoteCardCharTagToGlobal,
+  promoteCharTagToCard,
+  refreshCardCharTags,
+  removeCardCharTag,
+  upsertCardCharTag,
+} from '@/state/cardCharTags';
 import {
   CHAR_TAG_FIELDS,
   CHAR_TAG_FIELD_LABELS,
@@ -31,29 +37,18 @@ import {
   removeGlobalCharTag,
   upsertGlobalCharTag,
 } from '@/state/globalCharTags';
-import { activeCard, refreshActiveCard } from '@/state/activeCard';
-import {
-  activeNaiPlan,
-  defaultCardAvatarRefOptions,
-  ensureCardPreciseRefSet,
-  isCardPreciseRefSetEmpty,
-  settings,
-  type NaiCardAvatarRefOptions,
-  type NaiCardPreciseRefSet,
-  type NaiPreciseRef,
-} from '@/state/settings';
 import { getContext } from '@/st/context';
 import { computed, onMounted, ref } from 'vue';
 
 /**
- * 角色管理 —— 两层固定外貌库:
- * - 全局库:跨所有聊天生效的只读模板,AI 永不修改,仅手动维护(适合玩家角色等固定形象)。
- * - 本聊天库:仅当前聊天,柏宝书自动建档、AI 随剧情变更;同名时优先于全局。
- * 外貌按字段记录(sex/hair/eyes/...),拼接结果即最终 tag;生成 tag 时 AI 照抄库中字段,
- * 残留的 @角色名 占位符由插件兜底替换 —— 外貌稳定不漂移。
+ * 角色管理 —— 三层固定外貌库（优先级：本聊天 > 本角色卡 > 全局）：
+ * - 全局库:跨所有角色卡与聊天生效的只读模板,AI 永不修改,仅手动维护(适合玩家主角等)。
+ * - 本角色卡库:按当前 ST 角色卡(或群聊)隔离保存,同卡下开新对话依然有效,换卡自动切换,AI 永不修改。
+ * - 本聊天库:仅当前聊天,柏宝书自动建档、AI 随剧情变更;同名时优先于角色卡与全局。
+ * 外貌支持分字段 tag、整串 tag 或纯自然语言外貌（留空 tag 也可保存），AI 照抄/沿用且 @角色名 兜底替换。
  */
 
-type Scope = 'chat' | 'global';
+type Scope = 'chat' | 'card' | 'global';
 
 interface Draft {
   name: string;
@@ -89,17 +84,19 @@ const FIELD_PLACEHOLDERS: Record<CharTagField, string> = {
   outfit: '固定着装,可不填',
 };
 
-/** 全局库名字集(响应式),用于分区与「覆盖」徽标。 */
+/** 角色卡库与全局库名字集(响应式),用于分区与「覆盖」徽标。 */
+const cardNameSet = computed(() => new Set(cardCharTagLib.entries.map(entry => entry.name)));
 const globalNameSet = computed(() => new Set(globalCharTagLib.entries.map(entry => entry.name)));
 
 /**
  * 本聊天分区 = 派生库里「属于本聊天」的条目:
- * 本聊天基线里的(含覆盖全局的同名条目)+ 非全局的(AI 楼层建档等)。
- * 纯全局条目只出现在全局分区。
+ * 本聊天基线里的(含覆盖角色卡/全局的同名条目)+ 既不在角色卡也不在全局里的(AI 楼层建档等)。
  */
 const chatEntries = computed(() =>
   charTagLib.entries.filter(
-    entry => charTagBaseNames.has(entry.name) || !globalNameSet.value.has(entry.name),
+    entry =>
+      charTagBaseNames.has(entry.name) ||
+      (!cardNameSet.value.has(entry.name) && !globalNameSet.value.has(entry.name)),
   ),
 );
 
@@ -155,88 +152,17 @@ function addEntry(scope: Scope = 'chat') {
   historyOpen.value = false;
 }
 
-/* —— 当前 ST 角色卡(或群聊)的 NAI 精准参考(同卡跨聊天共享,换卡自动切换) —— */
-
 onMounted(() => {
   refreshActiveCard();
+  refreshCardCharTags();
 });
-
-const naiPlan = computed(() => activeNaiPlan());
-const naiRefCaps = computed(() => naiPreciseRefCaps(naiPlan.value.model));
-const cardRefSet = computed<NaiCardPreciseRefSet | null>(() =>
-  activeCard.key ? (settings.nai.cardPreciseRefs[activeCard.key] ?? null) : null,
-);
-const cardRefs = computed<NaiPreciseRef[]>(() => cardRefSet.value?.refs ?? []);
-const cardEnabled = computed<boolean>({
-  get: () => cardRefSet.value?.enabled ?? true,
-  set: value => {
-    if (!activeCard.key) return;
-    ensureCardPreciseRefSet(activeCard.key, activeCard.name).enabled = value;
-    pruneEmptyCardSet();
-  },
-});
-const cardIgnoreGlobal = computed<boolean>({
-  get: () => cardRefSet.value?.ignoreGlobal ?? false,
-  set: value => {
-    if (!activeCard.key) return;
-    ensureCardPreciseRefSet(activeCard.key, activeCard.name).ignoreGlobal = value;
-    pruneEmptyCardSet();
-  },
-});
-const cardAvatarSlot = computed<CardAvatarSlot | null>(() => {
-  if (!activeCard.key || !activeCard.avatar) return null;
-  return {
-    name: activeCard.name,
-    src: cardAvatarUrl(activeCard.avatar),
-    enabled: cardRefSet.value?.useCardAvatar ?? false,
-    options: cardRefSet.value?.avatarRef ?? defaultCardAvatarRefOptions(),
-  };
-});
-
-function setCardUseAvatar(value: boolean) {
-  if (!activeCard.key || !activeCard.avatar) return;
-  ensureCardPreciseRefSet(activeCard.key, activeCard.name).useCardAvatar = value;
-  pruneEmptyCardSet();
-}
-
-function patchCardAvatarOptions(patch: Partial<NaiCardAvatarRefOptions>) {
-  if (!activeCard.key || !activeCard.avatar) return;
-  const opt = ensureCardPreciseRefSet(activeCard.key, activeCard.name).avatarRef;
-  Object.assign(opt, patch);
-  pruneEmptyCardSet();
-}
-
-const cardUseAvatar = computed(() => !!cardAvatarSlot.value?.enabled);
-const cardTotalCount = computed(() => cardRefs.value.length + (cardUseAvatar.value ? 1 : 0));
-const cardActiveCount = computed(() => {
-  if (!cardEnabled.value) return 0;
-  return cardRefs.value.filter(r => r.enabled).length + (cardUseAvatar.value ? 1 : 0);
-});
-const globalActiveCount = computed(() =>
-  cardIgnoreGlobal.value ? 0 : settings.nai.preciseRefs.filter(r => r.enabled).length,
-);
-const cardTotalActiveWithGlobal = computed(() => cardActiveCount.value + globalActiveCount.value);
-
-function ensureCurrentCardRefList(): NaiPreciseRef[] {
-  return ensureCardPreciseRefSet(activeCard.key, activeCard.name).refs;
-}
-
-/** 若当前卡已无参考图且所有开关都是默认态,清掉空壳键避免 settings 留垃圾。 */
-function pruneEmptyCardSet() {
-  if (!activeCard.key) return;
-  const set = settings.nai.cardPreciseRefs[activeCard.key];
-  if (set && isCardPreciseRefSetEmpty(set)) {
-    delete settings.nai.cardPreciseRefs[activeCard.key];
-  }
-}
 
 /* —— 分区折叠(参照柏宝书「计划/悬念」)——
  * 标题行兼作折叠开关;折叠态是本机视图偏好,走 localStorage、不进设置(跨设备同步没意义)。 */
-type FoldKey = Scope | 'cardRef';
-const COLLAPSE_KEYS: Record<FoldKey, string> = {
+const COLLAPSE_KEYS: Record<Scope, string> = {
   global: 'bbi.ui.charGlobalCollapsed.v1',
+  card: 'bbi.ui.charCardCollapsed.v1',
   chat: 'bbi.ui.charChatCollapsed.v1',
-  cardRef: 'bbi.ui.charCardRefCollapsed.v1',
 };
 function loadCollapsed(key: string): boolean {
   try {
@@ -253,20 +179,20 @@ function persistCollapsed(key: string, value: boolean) {
   }
 }
 const globalCollapsed = ref(loadCollapsed(COLLAPSE_KEYS.global));
+const cardCollapsed = ref(loadCollapsed(COLLAPSE_KEYS.card));
 const chatCollapsed = ref(loadCollapsed(COLLAPSE_KEYS.chat));
-const cardRefCollapsed = ref(loadCollapsed(COLLAPSE_KEYS.cardRef));
-function toggleFold(scope: FoldKey) {
-  const target =
-    scope === 'global' ? globalCollapsed : scope === 'chat' ? chatCollapsed : cardRefCollapsed;
+function toggleFold(scope: Scope) {
+  const target = scope === 'global' ? globalCollapsed : scope === 'card' ? cardCollapsed : chatCollapsed;
   target.value = !target.value;
   persistCollapsed(COLLAPSE_KEYS[scope], target.value);
 }
 // 无条目即无可折叠:不显示箭头与计数,也强制展开(避免删空后卡在收拢的空态)
 const globalFoldable = computed(() => globalCharTagLib.entries.length > 0);
 const globalShown = computed(() => !globalCollapsed.value || !globalFoldable.value);
+const cardFoldable = computed(() => cardCharTagLib.entries.length > 0);
+const cardShown = computed(() => !cardCollapsed.value || !cardFoldable.value);
 const chatFoldable = computed(() => chatEntries.value.length > 0);
 const chatShown = computed(() => !chatCollapsed.value || !chatFoldable.value);
-const cardRefShown = computed(() => !cardRefCollapsed.value);
 
 function closeEntry() {
   editingName.value = null;
@@ -289,8 +215,12 @@ function confirmEntry() {
     toastr.warning('角色名不能为空', '柏宝绘');
     return;
   }
-  if (!previewTag.value) {
-    toastr.warning('至少填一个外貌字段(或整串 tag)', '柏宝绘');
+  if (!previewTag.value && !d.nl.trim()) {
+    toastr.warning('至少填一个外貌字段、整串 tag 或自然语言外貌', '柏宝绘');
+    return;
+  }
+  if (draftScope.value === 'card' && !activeCard.key) {
+    toastr.warning('请先进入一个角色卡或群聊再保存到本角色卡', '柏宝绘');
     return;
   }
   const entryData: CharTagEntry = {
@@ -305,7 +235,9 @@ function confirmEntry() {
   const ok =
     draftScope.value === 'global'
       ? upsertGlobalCharTag(entryData, editingName.value ?? undefined)
-      : upsertCharTag(entryData, editingName.value ?? undefined, { recordChanges: true });
+      : draftScope.value === 'card'
+        ? upsertCardCharTag(entryData, editingName.value ?? undefined)
+        : upsertCharTag(entryData, editingName.value ?? undefined, { recordChanges: true });
   if (ok) closeEntry();
 }
 
@@ -318,11 +250,12 @@ function confirmRemove() {
   confirmDeleteOpen.value = false;
   if (!editingName.value) return;
   if (editingScope.value === 'global') removeGlobalCharTag(editingName.value);
+  else if (editingScope.value === 'card') removeCardCharTag(editingName.value);
   else removeCharTag(editingName.value);
   closeEntry();
 }
 
-/* —— 提升为全局 / 复制到本聊天 —— */
+/* —— 层间流转:存到本角色卡 / 提升为全局 / 复制到本聊天 —— */
 const confirmPromoteOpen = ref(false);
 function askPromote() {
   confirmPromoteOpen.value = true;
@@ -330,8 +263,24 @@ function askPromote() {
 function confirmPromote() {
   confirmPromoteOpen.value = false;
   if (!editingName.value) return;
-  if (promoteCharTagToGlobal(editingName.value)) {
+  const ok =
+    editingScope.value === 'card'
+      ? promoteCardCharTagToGlobal(editingName.value)
+      : promoteCharTagToGlobal(editingName.value);
+  if (ok) {
     toastr.success(`「${editingName.value}」已提升为全局角色,所有聊天生效`, '柏宝绘');
+  }
+  closeEntry();
+}
+
+function promoteToCard() {
+  if (!editingName.value) return;
+  if (!activeCard.key) {
+    toastr.warning('请先进入角色卡或群聊', '柏宝绘');
+    return;
+  }
+  if (promoteCharTagToCard(editingName.value)) {
+    toastr.success(`「${editingName.value}」已保存到当前角色卡,同卡所有聊天共享`, '柏宝绘');
   }
   closeEntry();
 }
@@ -339,7 +288,11 @@ function confirmPromote() {
 function copyToChat() {
   if (!editingName.value) return;
   const name = editingName.value;
-  if (copyGlobalCharTagToChat(name)) {
+  const ok =
+    editingScope.value === 'card'
+      ? copyCardCharTagToChat(name)
+      : copyGlobalCharTagToChat(name);
+  if (ok) {
     toastr.success(`已把「${name}」复制到本聊天,之后本聊天以副本为准`, '柏宝绘');
   }
   closeEntry();
@@ -412,6 +365,14 @@ function confirmRollback() {
   }
 }
 
+function scopeLabel(scope: Scope): string {
+  return scope === 'global' ? '全局' : scope === 'card' ? '本角色卡' : '本聊天';
+}
+
+function scopePillClass(scope: Scope): string {
+  return scope === 'global' ? 'is-global' : scope === 'card' ? 'is-card' : 'is-chat';
+}
+
 function sourceLabel(entry: CharTagEntry): string {
   return entry.source === 'book' ? '柏宝书' : entry.source === 'ai' ? 'AI 维护' : '手动';
 }
@@ -425,74 +386,84 @@ function sourceLabel(entry: CharTagEntry): string {
     <hr class="bbi-rule" />
 
     <p class="bbi-field-hint">
-      角色固定外貌库:生成 tag 时 AI 照抄库中字段,@角色名 占位符也会被替换为库中最新外貌,稳定不漂移。
+      角色固定外貌库（优先级：本聊天 &gt; 本角色卡 &gt; 全局）:支持结构化字段、整串 tag 或纯自然语言外貌。AI 生图时会沿用库中外貌,@角色名 占位符也会自动替换为对应外貌。
     </p>
 
-    <!-- ===== 当前角色卡的精准参考(NAI 4.5 / V5,跨本卡所有聊天共享、换卡自动切换) ===== -->
-    <div class="bbi-char-section bbi-card-ref-section">
+    <!-- ===== 本角色卡角色(同卡跨聊天共享、换卡自动切换) ===== -->
+    <div class="bbi-char-section">
       <div class="bbi-char-section-head">
         <button
           class="bbi-fold-head"
           type="button"
-          :aria-expanded="cardRefShown"
-          :title="cardRefShown ? '收起当前角色卡精准参考' : '展开当前角色卡精准参考'"
-          @click="toggleFold('cardRef')"
+          :class="{ 'is-static': !cardFoldable }"
+          :disabled="!cardFoldable"
+          :aria-expanded="cardShown"
+          :title="cardFoldable ? (cardShown ? '收起本角色卡角色' : '展开本角色卡角色') : ''"
+          @click="toggleFold('card')"
         >
-          <Icon name="chevron" class="bbi-fold-caret" :class="{ 'is-collapsed': !cardRefShown }" />
+          <Icon v-if="cardFoldable" name="chevron" class="bbi-fold-caret" :class="{ 'is-collapsed': !cardShown }" />
           <span class="bbi-field-label">
-            精准参考(NAI)
+            本角色卡角色
             <span v-if="activeCard.key" class="bbi-card-badge">
               {{ activeCard.kind === 'group' ? '群聊' : '角色卡' }} · {{ activeCard.name }}
             </span>
           </span>
-          <span v-if="cardTotalCount" class="bbi-count">
-            {{ cardActiveCount }}/{{ cardTotalCount }}
-          </span>
+          <span v-if="cardFoldable" class="bbi-count">{{ cardCharTagLib.entries.length }}</span>
+        </button>
+        <button
+          class="bbi-add-mini"
+          type="button"
+          :disabled="!activeCard.key"
+          :title="activeCard.key ? '添加本角色卡角色' : '请先进入角色卡或群聊'"
+          @click="addEntry('card')"
+        >
+          <Icon name="plus" />
         </button>
       </div>
-      <div class="bbi-fold-wrap" :class="{ 'is-collapsed': !cardRefShown }">
+      <div class="bbi-fold-wrap" :class="{ 'is-collapsed': !cardShown }">
         <div class="bbi-fold-inner">
           <p v-if="!activeCard.key" class="bbi-char-empty">
-            进入任意角色卡或群聊后,可在此配置属于该角色卡的专属参考图(同卡所有聊天共享,切卡自动隔离)。
+            进入任意角色卡或群聊后,可在此维护属于该角色卡的固定角色(同一张卡新开对话依然保留,切换角色卡自动隔离,不浪费全局 token)。
           </p>
           <template v-else>
-            <div class="bbi-card-ref-bar">
-              <div class="bbi-card-ref-toggles">
-                <label class="bbi-card-ref-toggle" title="关闭后暂时停用本角色卡的所有参考图">
-                  <input v-model="cardEnabled" type="checkbox" class="bbi-checkbox" />
-                  启用本卡参考
-                </label>
-                <label class="bbi-card-ref-toggle" title="勾选后本角色卡不叠加 NAI 面板里的全局精准参考">
-                  <input v-model="cardIgnoreGlobal" type="checkbox" class="bbi-checkbox" />
-                  忽略全局参考
-                </label>
-              </div>
-              <span class="bbi-card-ref-meta">
-                <template v-if="globalActiveCount > 0">另叠加全局 {{ globalActiveCount }} 张 · </template>
-                <template v-if="cardTotalActiveWithGlobal > 0">
-                  至多 +{{ cardTotalActiveWithGlobal * 5 }} Anlas/图
-                </template>
-                <template v-else>点图卡编辑，右上角圆钮快捷开关</template>
-              </span>
-            </div>
-
-            <p v-if="settings.defaultBackend === 'nai' && !naiPlan.usePreciseRefs" class="bbi-card-ref-banner">
-              当前 NAI 出图方案「{{ naiPlan.name }}」已关闭精准参考总开关，出图时不会发送参考图。
+            <p class="bbi-field-hint">
+              同一角色卡下跨所有聊天共享,仅手动维护(AI 不会修改);切换其他角色卡时自动隔离,不会塞进别的卡的请求里。本聊天有同名条目时以本聊天为准。
             </p>
-            <p v-else-if="settings.defaultBackend === 'nai' && !naiRefCaps.supported" class="bbi-card-ref-banner">
-              当前 NAI 方案模型不支持精准参考(Medium 档官方禁止)，切换为 NAI 5 Full / 5 Curated / 4.5 即生效。
+            <ul v-if="cardCharTagLib.entries.length" class="bbi-char-grid">
+              <li v-for="entry in cardCharTagLib.entries" :key="entry.name" class="bbi-char-card">
+                <button class="bbi-char-card-btn" type="button" @click="openEntry(entry, 'card')">
+                  <span class="bbi-char-card-head">
+                    <span class="bbi-char-name">{{ entry.name }}</span>
+                    <span class="bbi-char-pills">
+                      <span class="bbi-char-pill is-card">角色卡</span>
+                      <span
+                        v-if="charTagBaseNames.has(entry.name)"
+                        class="bbi-char-pill is-override"
+                        title="本聊天有同名角色,当前聊天以本聊天的为准"
+                      >
+                        本聊天已覆盖
+                      </span>
+                      <span
+                        v-else-if="globalNameSet.has(entry.name)"
+                        class="bbi-char-pill is-override"
+                        title="与全局库同名,本角色卡覆盖全局"
+                      >
+                        覆盖全局
+                      </span>
+                    </span>
+                  </span>
+                  <span v-if="chipsOf(entry).length" class="bbi-char-chips">
+                    <span v-for="chip in chipsOf(entry)" :key="chip.label" class="bbi-chip" :title="chip.label">
+                      {{ chip.value }}
+                    </span>
+                  </span>
+                  <span v-else class="bbi-char-raw">{{ entry.raw || entry.nl }}</span>
+                </button>
+              </li>
+            </ul>
+            <p v-else class="bbi-char-empty">
+              当前角色卡还没有固定角色。可在本聊天角色的编辑弹窗里点「存到本角色卡」,或点右上角「+」直接添加。
             </p>
-
-            <NaiPreciseRefPanel
-              scope="card"
-              :items="cardRefs"
-              :avatar-slot="cardAvatarSlot"
-              :dimmed="!cardEnabled"
-              :ensure-list="ensureCurrentCardRefList"
-              :on-mutated="pruneEmptyCardSet"
-              @update:avatar-enabled="setCardUseAvatar"
-              @update:avatar-options="patchCardAvatarOptions"
-            />
           </template>
         </div>
       </div>
@@ -522,7 +493,7 @@ function sourceLabel(entry: CharTagEntry): string {
       <div class="bbi-fold-wrap" :class="{ 'is-collapsed': !globalShown }">
         <div class="bbi-fold-inner">
           <p class="bbi-field-hint">
-            所有聊天生效,仅手动维护——AI 不会修改全局角色,适合玩家角色等固定形象。本聊天有同名角色时以本聊天为准。
+            所有角色卡与聊天生效,仅手动维护——AI 不会修改全局角色,适合玩家主角等固定形象。本聊天或本角色卡有同名角色时优先于全局。
           </p>
           <ul v-if="globalCharTagLib.entries.length" class="bbi-char-grid">
           <li v-for="entry in globalCharTagLib.entries" :key="entry.name" class="bbi-char-card">
@@ -534,6 +505,9 @@ function sourceLabel(entry: CharTagEntry): string {
                   <span v-if="charTagBaseNames.has(entry.name)" class="bbi-char-pill is-override" title="本聊天有同名角色,当前聊天以本聊天的为准">
                     本聊天已覆盖
                   </span>
+                  <span v-else-if="cardNameSet.has(entry.name)" class="bbi-char-pill is-override" title="本角色卡有同名角色,当前卡以本角色卡为准">
+                    本卡已覆盖
+                  </span>
                 </span>
               </span>
               <span v-if="chipsOf(entry).length" class="bbi-char-chips">
@@ -541,12 +515,12 @@ function sourceLabel(entry: CharTagEntry): string {
                   {{ chip.value }}
                 </span>
               </span>
-              <span v-else class="bbi-char-raw">{{ entry.raw }}</span>
+              <span v-else class="bbi-char-raw">{{ entry.raw || entry.nl }}</span>
             </button>
           </li>
           </ul>
           <p v-else class="bbi-char-empty">
-            还没有全局角色。在本聊天角色的编辑弹窗里点「提升为全局」,或点右上角「+」添加。
+            还没有全局角色。在本聊天或本角色卡的编辑弹窗里点「提升为全局」,或点右上角「+」添加。
           </p>
         </div>
       </div>
@@ -575,7 +549,7 @@ function sourceLabel(entry: CharTagEntry): string {
       <div class="bbi-fold-wrap" :class="{ 'is-collapsed': !chatShown }">
         <div class="bbi-fold-inner">
           <p class="bbi-field-hint">
-            仅当前聊天生效:柏宝书角色自动建档,AI 随剧情报告永久变化;可查看历史并回滚。
+            仅当前聊天生效:柏宝书/AI 自动建档并随剧情变更;可将重要角色点进详情「存到本角色卡」,同一张卡新开对话依然可用。
           </p>
           <ul v-if="chatEntries.length" class="bbi-char-grid">
           <li v-for="entry in chatEntries" :key="entry.name" class="bbi-char-card">
@@ -589,7 +563,10 @@ function sourceLabel(entry: CharTagEntry): string {
                   >
                     {{ sourceLabel(entry) }}
                   </span>
-                  <span v-if="globalNameSet.has(entry.name)" class="bbi-char-pill is-override" title="与全局库同名,当前聊天以本条为准">
+                  <span v-if="cardNameSet.has(entry.name)" class="bbi-char-pill is-override" title="与本角色卡库同名,当前聊天以本条为准">
+                    覆盖角色卡
+                  </span>
+                  <span v-else-if="globalNameSet.has(entry.name)" class="bbi-char-pill is-override" title="与全局库同名,当前聊天以本条为准">
                     覆盖全局
                   </span>
                   <span
@@ -606,7 +583,7 @@ function sourceLabel(entry: CharTagEntry): string {
                   {{ chip.value }}
                 </span>
               </span>
-              <span v-else class="bbi-char-raw">{{ entry.raw }}</span>
+              <span v-else class="bbi-char-raw">{{ entry.raw || entry.nl }}</span>
             </button>
           </li>
           </ul>
@@ -623,14 +600,14 @@ function sourceLabel(entry: CharTagEntry): string {
         <header class="bbi-modal-head">
           <span class="bbi-modal-title">
             {{ editingName ? '编辑角色' : '添加角色' }}
-            <span v-if="editingName" class="bbi-char-pill" :class="editingScope === 'global' ? 'is-global' : 'is-chat'">
-              {{ editingScope === 'global' ? '全局' : '本聊天' }}
+            <span v-if="editingName" class="bbi-char-pill" :class="scopePillClass(editingScope)">
+              {{ scopeLabel(editingScope) }}
             </span>
           </span>
           <button class="bbi-icon-mini" type="button" title="关闭" @click="closeEntry"><Icon name="close" /></button>
         </header>
 
-        <!-- 作用域:仅新建时可选;已有条目换层用底部「提升为全局 / 复制到本聊天」 -->
+        <!-- 作用域:仅新建时可选;已有条目换层用底部「存到本角色卡 / 提升为全局 / 复制到本聊天」 -->
         <div v-if="!editingName" class="bbi-modal-field">
           <span class="bbi-modal-label">保存到</span>
           <div class="bbi-segmented">
@@ -644,6 +621,16 @@ function sourceLabel(entry: CharTagEntry): string {
             </button>
             <button
               class="bbi-seg"
+              :class="{ 'is-on': draftScope === 'card' }"
+              :disabled="!activeCard.key"
+              :title="activeCard.key ? '同卡跨聊天共享' : '请先进入角色卡或群聊'"
+              type="button"
+              @click="draftScope = 'card'"
+            >
+              本角色卡
+            </button>
+            <button
+              class="bbi-seg"
               :class="{ 'is-on': draftScope === 'global' }"
               type="button"
               @click="draftScope = 'global'"
@@ -652,7 +639,13 @@ function sourceLabel(entry: CharTagEntry): string {
             </button>
           </div>
           <span class="bbi-field-hint">
-            {{ draftScope === 'global' ? '全局:所有聊天生效,AI 不会修改,tag 有问题需手动改。' : '本聊天:仅当前聊天,AI 可随剧情自动变更。' }}
+            {{
+              draftScope === 'global'
+                ? '全局:所有角色卡与聊天生效,AI 不会修改。'
+                : draftScope === 'card'
+                  ? '本角色卡:仅当前角色卡内跨新旧对话共享,换卡自动隔离,AI 不会修改。'
+                  : '本聊天:仅当前聊天,AI 可随剧情自动变更。'
+            }}
           </span>
         </div>
 
@@ -696,20 +689,20 @@ function sourceLabel(entry: CharTagEntry): string {
         </label>
 
         <label class="bbi-modal-field">
-          <span class="bbi-modal-label">自然语言外貌(可选)</span>
+          <span class="bbi-modal-label">自然语言外貌(可选 / 纯自然语言模式必填其一)</span>
           <BbiTextarea
             v-model="draft.nl"
             :rows="2"
-            :max-rows="4"
+            :max-rows="5"
             mono
-            placeholder="一句连贯英文外貌描述,自然语言模式下替换 nl 里的 @角色名 用;留空则用 tag 串替换"
+            placeholder="完整的自然语言外貌描述(语种与提示词规范一致即可);纯自然语言模型可直接只填这一栏"
             @input="markManual"
           />
         </label>
 
         <div class="bbi-char-preview">
           <span class="bbi-field-label">最终 tag 预览</span>
-          <code class="bbi-char-preview-tag">{{ previewTag || '(空)' }}</code>
+          <code class="bbi-char-preview-tag">{{ previewTag || (draft.nl.trim() ? '（仅自然语言外貌）' : '(空)') }}</code>
           <span v-if="draftIsRaw" class="bbi-char-preview-mode">整串模式</span>
         </div>
 
@@ -743,16 +736,25 @@ function sourceLabel(entry: CharTagEntry): string {
           </button>
           <span class="bbi-modal-foot-spacer"></span>
           <button
-            v-if="editingName && editingScope === 'chat'"
+            v-if="editingName && editingScope === 'chat' && activeCard.key"
             class="bbi-btn"
             type="button"
-            title="把当前外貌快照进全局库,所有聊天生效;本聊天副本与变更记录将清除"
+            title="保存到当前角色卡:同卡新开对话依然保留,本聊天副本将清除"
+            @click="promoteToCard"
+          >
+            <Icon name="bookmark" /> 存到本角色卡
+          </button>
+          <button
+            v-if="editingName && (editingScope === 'chat' || editingScope === 'card')"
+            class="bbi-btn"
+            type="button"
+            title="把当前外貌快照进全局库,所有角色卡与聊天生效;原层副本将清除"
             @click="askPromote"
           >
             <Icon name="star" /> 提升为全局
           </button>
           <button
-            v-if="editingName && editingScope === 'global'"
+            v-if="editingName && (editingScope === 'global' || editingScope === 'card')"
             class="bbi-btn"
             type="button"
             title="复制为本聊天副本:之后本聊天以副本为准,AI 可对其变更"
@@ -792,8 +794,8 @@ function sourceLabel(entry: CharTagEntry): string {
           top-layer
           @confirm="confirmPromote"
         >
-          把「{{ editingName }}」的当前外貌快照进全局库?之后所有聊天(包括本聊天)都以全局值为准,
-          AI 不能再修改它;本聊天的副本与变更记录将被清除。
+          把「{{ editingName }}」的当前外貌快照进全局库?之后所有角色卡与聊天都会包含它,
+          AI 不能再修改它;原层级的副本将被清除。
         </ConfirmDialog>
       </div>
     </ModalMask>
@@ -995,6 +997,11 @@ function sourceLabel(entry: CharTagEntry): string {
   background: var(--bbi-accent);
   border-color: transparent;
 }
+.bbi-char-pill.is-card {
+  color: var(--bbi-accent);
+  background: var(--bbi-accent-soft);
+  border-color: transparent;
+}
 .bbi-char-pill.is-chat {
   color: var(--bbi-ink-soft);
 }
@@ -1179,7 +1186,7 @@ function sourceLabel(entry: CharTagEntry): string {
   border: 1px solid var(--bbi-line);
 }
 
-/* —— 当前角色卡精准参考区块 —— */
+/* —— 当前角色卡徽标 —— */
 .bbi-card-badge {
   display: inline-block;
   margin-left: 6px;
@@ -1191,43 +1198,6 @@ function sourceLabel(entry: CharTagEntry): string {
   font-size: 11px;
   font-weight: 500;
   vertical-align: middle;
-}
-.bbi-card-ref-bar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px 14px;
-  flex-wrap: wrap;
-  margin-bottom: 10px;
-}
-.bbi-card-ref-toggles {
-  display: flex;
-  align-items: center;
-  gap: 14px;
-  flex-wrap: wrap;
-}
-.bbi-card-ref-toggle {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 12.5px;
-  color: var(--bbi-ink-soft);
-  cursor: pointer;
-}
-.bbi-card-ref-meta {
-  font-size: 11.5px;
-  color: var(--bbi-ink-muted);
-  font-variant-numeric: tabular-nums;
-}
-.bbi-card-ref-banner {
-  margin: 0 0 10px;
-  padding: 7px 11px;
-  border-left: 2.5px solid var(--bbi-warning);
-  border-radius: 0 var(--bbi-radius-sm) var(--bbi-radius-sm) 0;
-  background: var(--bbi-warning-soft);
-  color: var(--bbi-ink);
-  font-size: 12px;
-  line-height: 1.45;
 }
 
 .bbi-icon-mini {

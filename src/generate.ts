@@ -23,18 +23,13 @@
  */
 
 import type { ImageCharacterPrompt } from '@/autoTag/protocol';
-import { resolveActivePreciseRefs } from '@/backends/preciseRefResolve';
 import { comfySimpleParams, composeNegative, composePositive, validateSimpleConfig, type SimpleGenValues } from '@/backends/comfyTemplates';
 import { generateComfyImage, randomSeed, type ComfyImageResult } from '@/backends/comfyui';
 import { buildMossPrompt, type ComicLayout } from '@/backends/mossLayout';
-import { generateNaiImage, naiRandomSeed, naiSupportsCharacterPrompts } from '@/backends/nai';
 import { effectiveOrientation, parseSize, pickSize, type Orientation } from '@/backends/size';
-import { acquireNaiSlot } from '@/floor/genQueue';
 import type { GenerationMeta } from '@/generationMeta';
-import { getContext } from '@/st/context';
 import { imageTagKind, type ImageTagContent } from '@/st/imageTagRegex';
-import { readCurrentCardInfo } from '@/state/activeCard';
-import { activeComfyPreset, activeComfyServer, activeNaiEndpoint, activeNaiPlan, activeOrientationLock, effectiveComfyConn, effectiveNai, settings, type BackendId, type ComfyKind } from '@/state/settings';
+import { activeComfyPreset, activeComfyServer, activeOrientationLock, effectiveComfyConn, type BackendId, type ComfyKind } from '@/state/settings';
 
 /** 一次生成的输入。与协议层 ImageInsertion 同形,但不含正文位置信息。 */
 export interface GenerateInput {
@@ -110,62 +105,33 @@ export interface BackendStatus {
  * 与出图组装同一口径 validateSimpleConfig,避免「卡片能点、出图才报错」);NAI 要 url + key。
  */
 export function backendStatus(): BackendStatus {
-  const backend = settings.defaultBackend;
-
-  if (backend === 'nai') {
-    const model = activeNaiPlan().model;
-    // 支持与否只看模型,与配没配齐无关:第三方要在出图前就知道该不该传 characters
-    const supportsCharacters = naiSupportsCharacterPrompts(model);
-    const base = { backend, model, supportsCharacters };
-    // 地址与 key 取**当前方案引用的接入点**那一份(见 effectiveNai)。
-    // reason 里刻意**不带接入点名字**:它会经 getBackendStatus 原样递给第三方,而名字是用户
-    // 自己敲的——有人就拿站点域名当名字,带上等于把地址漏进公开返回值(见 public/api.ts 白名单)。
-    // 少了名字也不难定位:面板下拉里选中的就是这条。
-    const conn = activeNaiEndpoint();
-    if (!conn.url.trim()) {
-      return { ...base, configured: false, reason: '当前 NAI 接入点未填写服务地址' };
-    }
-    if (!conn.key.trim()) {
-      return { ...base, configured: false, reason: '当前 NAI 接入点未填写 API Key' };
-    }
-    return { ...base, configured: true, reason: '' };
-  }
-
-  if (backend === 'comfyui') {
-    const preset = activeComfyPreset();
-    const base = { backend, model: preset.name, supportsCharacters: false };
-    // 同 NAI 接入点:reason 不带服务器名(用户常拿地址当名字,reason 会递给第三方)
-    if (!activeComfyServer().url.trim()) {
-      return { ...base, configured: false, reason: '当前出图方案的渠道未填写地址' };
-    }
-    if (preset.mode === 'simple') {
-      const invalid = validateSimpleConfig(preset.simple);
-      if (invalid) return { ...base, configured: false, reason: invalid };
-      return { ...base, configured: true, reason: '' };
-    }
-    if (!preset.workflow.trim()) {
-      return { ...base, configured: false, reason: '当前工作流预设未填写工作流 JSON' };
-    }
-    return { ...base, configured: true, reason: '' };
-  }
-
-  // webui 只剩存量类型(设置迁移会把它归一成 comfyui/nai),真出现就是「没选后端」
-  return {
-    backend,
-    configured: false,
-    model: '',
+  const preset = activeComfyPreset();
+  const base: Omit<BackendStatus, 'configured' | 'reason'> = {
+    backend: 'comfyui',
+    model: preset.name,
     supportsCharacters: false,
-    reason: '出图后端未选择,请在柏宝绘「渠道」页选择出图渠道',
   };
+  if (!activeComfyServer().url.trim()) {
+    return { ...base, configured: false, reason: '当前出图方案的渠道未填写地址' };
+  }
+  if (preset.mode === 'simple') {
+    const invalid = validateSimpleConfig(preset.simple);
+    if (invalid) return { ...base, configured: false, reason: invalid };
+    return { ...base, configured: true, reason: '' };
+  }
+  if (!preset.workflow.trim()) {
+    return { ...base, configured: false, reason: '当前工作流预设未填写工作流 JSON' };
+  }
+  return { ...base, configured: true, reason: '' };
 }
 
 /**
- * 当前方案出的是哪类图:NAI 恒为插画;ComfyUI 看当前方案的类型。
+ * 当前方案出的是哪类图。
  * tag 的类型写在正文里,与它对不上的 tag 不能用当前方案出(插画 tag 喂给漫画模型、
  * 或分镜 JSON 喂给插画模型都只会出废图)——卡片据此禁用生成并提示整楼重新生成。
  */
 export function activeTagKind(): ComfyKind {
-  return settings.defaultBackend === 'comfyui' ? activeComfyPreset().kind : 'illustration';
+  return activeComfyPreset().kind;
 }
 
 /**
@@ -190,12 +156,8 @@ export function tagBlockReason(
  * 口径:显式指定 > NAI 当前方案的固定种子(>0)> 随机。
  * NAI 与 ComfyUI 的随机上界不同(各自协议的合法范围),故分开取。
  */
-export function decideSeed(backend: BackendId, override?: number): number {
+export function decideSeed(_backend: BackendId = 'comfyui', override?: number): number {
   if (override !== undefined && Number.isFinite(override) && override > 0) return Math.floor(override);
-  if (backend === 'nai') {
-    const fixed = activeNaiPlan().seed;
-    return fixed > 0 ? fixed : naiRandomSeed();
-  }
   return randomSeed();
 }
 
@@ -204,9 +166,6 @@ export function decideSeed(backend: BackendId, override?: number): number {
  *
  * 不负责落盘、不负责显示、不登记运行态、不做埋点 —— 那些是调用方的事。
  * signal 一路透传到 fetch/轮询;取消时抛 AbortError(DOMException)。
- *
- * 闸门纪律(见 floor/genQueue.ts):NAI 路径必须持槽发请求,release 放在 finally,
- * 漏一格就永久少一格并发。
  */
 export async function generateImage(
   input: GenerateInput,
@@ -214,116 +173,60 @@ export async function generateImage(
   progress: GenerateProgress = {},
 ): Promise<GenerateOutput> {
   const status = backendStatus();
-  // 兜底:卡片侧已用 configured 拦在按钮上,公开接口侧也会先报 not_configured。
-  // 真漏到这里说明上游判据漂了,宁可明说也别发一个注定 401/404 的请求。
   if (!status.configured) throw new Error(status.reason || '出图后端未配置');
-  // 同上兜底:卡片对类型不符的 tag 不给生成按钮
   const kind = activeTagKind();
   if (input.comic && kind !== 'comic') throw new Error('这是漫画分镜，当前出图方案不是漫画方案');
   if (!input.comic && kind === 'comic') throw new Error('当前出图方案是漫画方案，不能画插画 tag');
 
-  const isNai = status.backend === 'nai';
-  const characters = input.characters ?? [];
-  // 支持与否由后端说了算:ComfyUI 恒不支持;NAI 看模型是否 4.5/V5
-  const charactersApplied = characters.length > 0 && status.supportsCharacters;
+  const charactersApplied = false;
+  progress.onStart?.();
 
-  let release: (() => void) | null = null;
-  try {
-    // 持槽:取到槽位后本函数内一直持有,直到 finally 释放。闸门按接入点分(各站各自限流)。
-    // 参数仍在取到槽后才解开(排队期间改的步数等照样生效);排队中途切了方案换了站,
-    // 本次也只是在旧站的闸门里排的队,下一张起就归新站,不值得为此重排。
-    if (isNai) release = await acquireNaiSlot(signal, activeNaiEndpoint().id);
-    progress.onStart?.();
-
-    // 画幅锁在这里统一生效(卡片与公开接口同走本函数):只决定这一次用哪格尺寸,
-    // tag 里记的方向原样不动——promptHash 吃 tag 原文,改写会让老图无辜变 stale。
-    const size = effectiveOrientation(activeOrientationLock(), input.size ?? 'portrait');
-    let result: ComfyImageResult;
-    let meta: GenerationMeta;
-    if (isNai) {
-      let runConfig = effectiveNai();
-      // 按当前 ST 角色卡(跨聊天共享、换卡隔离) + 全局参考 + 本次出场角色解算精准参考
-      const card = readCurrentCardInfo();
-      const cardSet = card.key ? settings.nai.cardPreciseRefs[card.key] : undefined;
-      const ctx = getContext();
-      const resolvedRefs = resolveActivePreciseRefs({
-        planEnabled: runConfig.usePreciseRefs !== false,
-        cardSet,
-        cardAvatar: card.avatar,
-        globalRefs: settings.nai.preciseRefs,
-        characters,
-        prompt: input.prompt,
-        nl: input.nl,
-        userName: ctx?.name1 ?? '',
-        charName: card.name || ctx?.name2 || '',
-      });
-      if (resolvedRefs.length) {
-        runConfig = { ...runConfig, preciseRefs: resolvedRefs };
-      }
-      const output = await generateNaiImage(
-        runConfig,
-        // characters 原样透传:不支持的模型由 buildNaiParameters 自己滤掉(同一口径
-        // naiSupportsCharacterPrompts),在这儿再滤一遍只会多一处会漂的判据
-        { prompt: input.prompt, nl: input.nl ?? '', characters, seed: input.seed, size },
-        signal,
-        { onRetry: info => progress.onRetry?.({ attempt: info.attempt, max: info.max }) },
-      );
-      result = output.result;
-      meta = { backend: 'nai', model: status.model, ...output.usage };
-    } else {
-      let conn = effectiveComfyConn();
-      // 尺寸解析口径与 generateComfyImage 一致（未解析出时 0 = 用工作流自带尺寸）。
-      const px = parseSize(pickSize(conn, size));
-      const width = px?.width ?? 0;
-      const height = px?.height ?? 0;
-      let prompt = input.prompt;
-      let nl = input.nl ?? '';
-      if (input.comic) {
-        if (!px) throw new Error('漫画需要在出图方案里填好横竖尺寸（分镜坐标要按实际像素换算）');
-        // 固定正面并进 summary;不清掉的话 composePositive 会把它拼在 JSON 前面,整串就不是 JSON 了
-        prompt = buildMossPrompt(input.comic, width, height, conn.mode === 'simple' ? conn.simple.positive : '');
-        nl = '';
-        if (conn.mode === 'simple') conn = { ...conn, simple: { ...conn.simple, positive: '' } };
-      }
-      result = await generateComfyImage(
-        conn,
-        {
-          prompt,
-          nl,
-          negative_prompt: input.negative ?? '',
-          seed: input.seed,
-          size,
-        },
-        signal,
-        { onQueue: ahead => progress.onQueue?.(ahead) },
-      );
-      // ComfyUI 没有运行期跳过的概念，配方全在预设里，可在此直接快照。
-      const simpleValues: SimpleGenValues = {
-        prompt,
-        nl,
-        negative: input.negative,
-        seed: input.seed,
-        width,
-        height,
-      };
-      meta = {
-        backend: 'comfyui',
-        model: status.model,
-        width,
-        height,
-        // custom 模式的提示词由工作流里的占位符决定，无法在这里拼出全文，留空。
-        positive: conn.mode === 'simple' ? composePositive(conn.simple, simpleValues) : '',
-        negative: conn.mode === 'simple' ? composeNegative(conn.simple, simpleValues) : '',
-        artist: null,
-        vibes: [],
-        params: conn.mode === 'simple' ? comfySimpleParams(conn.simple) : { mode: 'custom' },
-      };
-    }
-
-    // 退避文案到此为止:图已拿到,落盘还要一会儿,不该继续显示「稍后重试」
-    progress.onRetry?.(null);
-    return { result, seed: input.seed, size, backend: status.backend, charactersApplied, meta };
-  } finally {
-    release?.();
+  const size = effectiveOrientation(activeOrientationLock(), input.size ?? 'portrait');
+  let conn = effectiveComfyConn();
+  const px = parseSize(pickSize(conn, size));
+  const width = px?.width ?? 0;
+  const height = px?.height ?? 0;
+  let prompt = input.prompt;
+  let nl = input.nl ?? '';
+  if (input.comic) {
+    if (!px) throw new Error('漫画需要在出图方案里填好横竖尺寸（分镜坐标要按实际像素换算）');
+    // 固定正面并进 summary;不清掉的话 composePositive 会把它拼在 JSON 前面,整串就不是 JSON 了
+    prompt = buildMossPrompt(input.comic, width, height, conn.mode === 'simple' ? conn.simple.positive : '');
+    nl = '';
+    if (conn.mode === 'simple') conn = { ...conn, simple: { ...conn.simple, positive: '' } };
   }
+  const result = await generateComfyImage(
+    conn,
+    {
+      prompt,
+      nl,
+      negative_prompt: input.negative ?? '',
+      seed: input.seed,
+      size,
+    },
+    signal,
+    { onQueue: ahead => progress.onQueue?.(ahead) },
+  );
+  const simpleValues: SimpleGenValues = {
+    prompt,
+    nl,
+    negative: input.negative,
+    seed: input.seed,
+    width,
+    height,
+  };
+  const meta: GenerationMeta = {
+    backend: 'comfyui',
+    model: status.model,
+    width,
+    height,
+    positive: conn.mode === 'simple' ? composePositive(conn.simple, simpleValues) : '',
+    negative: conn.mode === 'simple' ? composeNegative(conn.simple, simpleValues) : '',
+    artist: null,
+    vibes: [],
+    params: conn.mode === 'simple' ? comfySimpleParams(conn.simple) : { mode: 'custom' },
+  };
+
+  progress.onRetry?.(null);
+  return { result, seed: input.seed, size, backend: status.backend, charactersApplied, meta };
 }

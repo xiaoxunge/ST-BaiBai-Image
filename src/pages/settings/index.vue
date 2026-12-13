@@ -7,17 +7,13 @@ import Icon from '@/components/Icon.vue';
 import ModalMask from '@/components/ModalMask.vue';
 import { fetchModels, listStPresetNames, testChannel } from '@/api/client';
 import {
-  BACKENDS,
   DEFAULT_JAILBREAK_PROMPT,
-  DEFAULT_NAI_V5_SPEC,
-  DEFAULT_NAI_V5_THINKING,
   IMAGE_DISPLAY_SIZES,
   newChannel,
   sanitizeTagName,
   settings,
   type ApiChannel,
   type AutoTagPrompts,
-  type BackendId,
   type ImageDisplaySize,
   type TagGenMode,
 } from '@/state/settings';
@@ -39,9 +35,6 @@ const NAV_OPTIONS: { value: NavPosition; label: string }[] = [
   { value: 'top', label: '顶部' },
   { value: 'bottom', label: '底部' },
 ];
-
-// 出图后端可选项:与渠道页页签同口径,藏掉未开放的 webui
-const BACKEND_OPTIONS = BACKENDS.filter(b => b.value !== 'webui');
 
 /**
  * 思考强度候选:各家取值的并集,**不是**某一家的官方列表。
@@ -74,10 +67,6 @@ const navSel = computed<string>({
 const orbShapeSel = computed<string>({
   get: () => ui.orbShape,
   set: v => (ui.orbShape = v as OrbShape),
-});
-const backendSel = computed<string>({
-  get: () => settings.defaultBackend,
-  set: v => (settings.defaultBackend = v as BackendId),
 });
 const imageDisplaySel = computed<string>({
   get: () => settings.ui.imageDisplaySize,
@@ -186,22 +175,7 @@ interface TagPromptMeta {
   macros: { token: string; desc: string }[];
 }
 
-// 规范与思维链按后端成对排列:两者必须配对使用(思维链槽位要填的字段,
-// 得在同后端规范里有判据和词表),列在一起是为了改一个时能看见另一个。
-// 不按当前后端过滤——过滤会让「现在用的是哪份」变成隐式状态,反而更难排查。
-//
-// ⚠ NAI 只列一对,存的是 naiV5Spec / naiV5Thinking(键名带 V5 是历史包袱,见 settings.ts)。
-// 4.5 以下那套单串 tag 的 naiSpec / naiThinking 已随模型列表收窄一起下线,不再列出:
-// 可选模型只剩 4.5/V5,那两份永远走不到,列出来只会让人以为还有第二种口径要维护。
-//
-// 自然语言条件段(autoTag/prompt.ts 的 expandNlSections)对规范与思维链都展开,
-// 故 NAI 这两份都挂上这组宏;内置的 NAI 两份正是靠它一份文本兼顾「生成自然语言」开关两侧。
-const NL_SECTION_MACROS = [
-  { token: '{{#nl}}', desc: '条件段开头：到 {{/nl}} 为止的内容只在开启「生成自然语言」时保留。' },
-  { token: '{{^nl}}', desc: '条件段开头：到 {{/nl}} 为止的内容只在关闭「生成自然语言」时保留。' },
-  { token: '{{/nl}}', desc: '条件段结尾，与 {{#nl}} 或 {{^nl}} 配对使用；不支持嵌套。' },
-];
-
+// 通用自动 tag 提示词条目（ComfyUI 各方案自己的规范与思维链在「渠道 → 提示词库」配置）。
 const TAG_PROMPT_METAS: TagPromptMeta[] = [
   {
     key: 'jailbreak',
@@ -209,20 +183,6 @@ const TAG_PROMPT_METAS: TagPromptMeta[] = [
     hint: '仅在独立组装模式下作为置顶 system 附加，降低拒答率；使用 ST 当前预设时由该预设自己的破限生效。留空则用内置默认（与柏宝书同款文本）。',
     builtin: DEFAULT_JAILBREAK_PROMPT,
     macros: [],
-  },
-  {
-    key: 'naiV5Spec',
-    label: 'NAI \u89c4\u8303',
-    hint: '\u9ed8\u8ba4\u540e\u7aef\u4e3a NAI \u65f6\u62fc\u8fdb\u81ea\u52a8 tag \u8bf7\u6c42\uff0c\u5b9a\u4e49 Base Prompt\u3001\u539f\u751f Character Prompts \u4e0e\u82f1\u6587\u81ea\u7136\u8bed\u8a00\uff08nl \u4e00\u5f8b\u5199\u82f1\u6587\uff09\u30024.5 \u4e0e V5 \u5171\u7528\u8fd9\u4e00\u4efd\uff1achar_captions \u672c\u5c31\u662f v4 \u65f6\u4ee3\u7684\u534f\u8bae\uff0c\u4e24\u4ee3\u5199\u6cd5\u53e3\u5f84\u76f8\u540c\u3002{{#nl}}\u2026{{/nl}} \u4e4b\u95f4\u7684\u5185\u5bb9\u53ea\u5728 NAI \u9762\u677f\u5f00\u542f\u300c\u751f\u6210\u81ea\u7136\u8bed\u8a00\u300d\u65f6\u4fdd\u7559\uff0c{{^nl}}\u2026{{/nl}} \u4e4b\u95f4\u7684\u53ea\u5728\u5173\u95ed\u65f6\u4fdd\u7559\u3002\u7559\u7a7a\u7528\u5185\u7f6e\u9ed8\u8ba4\u3002',
-    builtin: DEFAULT_NAI_V5_SPEC,
-    macros: NL_SECTION_MACROS,
-  },
-  {
-    key: 'naiV5Thinking',
-    label: 'NAI 思维链',
-    hint: '默认后端为 NAI 时使用的输出前思考清单，作为 system 压在任务消息之后（解析时会自动剥掉思考块）。槽位块是「Base 块 + 每角色一块」，对应 characters[] 协议，与 ComfyUI 那份的单串形态不通用。与「NAI 规范」配套，同样按 {{#nl}}…{{/nl}} / {{^nl}}…{{/nl}} 条件段取舍。留空用内置默认。',
-    builtin: DEFAULT_NAI_V5_THINKING,
-    macros: NL_SECTION_MACROS,
   },
   // ComfyUI 的规范与思维链已移到渠道页「ComfyUI → 提示词库」(按方案引用、可多套),不在此列
 ];
@@ -617,11 +577,6 @@ async function confirmUpdate() {
         <div class="bbi-select-row">
           <span class="bbi-field-label">导航位置</span>
           <BbiSelect v-model="navSel" :options="NAV_OPTIONS" aria-label="导航位置" />
-        </div>
-
-        <div class="bbi-select-row">
-          <span class="bbi-field-label">出图后端</span>
-          <BbiSelect v-model="backendSel" :options="BACKEND_OPTIONS" aria-label="出图后端" />
         </div>
 
         <label class="bbi-switch-row">

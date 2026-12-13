@@ -52,7 +52,7 @@ const SYSTEM_PROMPT = `你是 ComfyUI API 格式工作流的动态参数定位�
 
 purpose 只能是：
 - positive_tag：正向 danbooru/tag 提示词输入。
-- positive_nl：与 tag 分开的自然语言正向输入。
+- positive_nl：与 tag 分开的自然语言正向输入（或纯自然语言模型的正向文本输入）。
 - positive_combined：同一个文本输入同时接收 tag 与自然语言；原值同时包含逗号 tag 和完整句子，或该模型用同一编码器接收两者时选择此项。
 - negative：负面提示词输入。
 - seed：主生成链使用的随机种子。
@@ -71,7 +71,7 @@ purpose 只能是：
    - 同一风格已由简短触发词表达时，不再保留自然语言中的重复风格句。
    - 负向保留通用质量、解剖、伪影和固定风格排除词；删除只针对导出示例人物或场景的临时排除词。
    - 不得复制片段文本，只返回 ID；没有固定片段就返回空数组。seed/width/height 的 keep 必须为空数组。
-8. 至少必须找到一个 positive_tag 或 positive_combined。无法可靠确认的输入不要猜。`;
+8. 至少必须找到一个 positive_tag、positive_nl 或 positive_combined。无法可靠确认的输入不要猜。`;
 
 interface PromptFragment {
   id: string;
@@ -269,7 +269,13 @@ export function applyWorkflowBindings(template: string, bindings: WorkflowBindin
 
   for (const binding of bindings) {
     const before = editableInput(workflow, binding);
-    if (binding.purpose === 'positive_tag' || binding.purpose === 'positive_combined') hasPositive = true;
+    if (
+      binding.purpose === 'positive_tag' ||
+      binding.purpose === 'positive_nl' ||
+      binding.purpose === 'positive_combined'
+    ) {
+      hasPositive = true;
+    }
     if (binding.purpose === 'positive_nl' && nlMode === 'none') nlMode = 'separate';
     if (binding.purpose === 'positive_combined') nlMode = 'combined';
     if (binding.purpose === 'negative') hasNegative = true;
@@ -283,12 +289,14 @@ export function applyWorkflowBindings(template: string, bindings: WorkflowBindin
     if (String(before) !== after) changes.push({ ...binding, before, after });
   }
 
-  if (!hasPositive && !getWorkflowPlaceholders(template).includes('prompt')) {
+  const beforePlaceholders = getWorkflowPlaceholders(template);
+  if (!hasPositive && !beforePlaceholders.includes('prompt') && !beforePlaceholders.includes('nl')) {
     throw new Error('AI 没有找到正向提示词输入');
   }
   const rendered = JSON.stringify(workflow, null, 2);
-  if (!getWorkflowPlaceholders(rendered).includes('prompt')) {
-    throw new Error('自动配置后的工作流仍缺少 %prompt%');
+  const afterPlaceholders = getWorkflowPlaceholders(rendered);
+  if (!afterPlaceholders.includes('prompt') && !afterPlaceholders.includes('nl')) {
+    throw new Error('自动配置后的工作流仍缺少 %prompt% 或 %nl%');
   }
   return { workflow: rendered, changes, nlMode, hasNegative };
 }

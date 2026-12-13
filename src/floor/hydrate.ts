@@ -4,7 +4,6 @@ import Card from '@/floor/Card.vue';
 import { clearAutoGenerateFlags } from '@/floor/autoGenerate';
 import { cardStyleSheet, cardStyleTextFallback } from '@/floor/cardStyles';
 import { onChatMutation } from '@/floor/chatObserver';
-import { setNaiConcurrency } from '@/floor/genQueue';
 import { clearAllGen, pruneGenSlots } from '@/floor/genState';
 import { clearAllTagPlans } from '@/floor/tagPlanState';
 import { SlotRegistry } from '@/floor/registry';
@@ -389,15 +388,6 @@ export function bindFloorHydration(): boolean {
         if (host instanceof HTMLElement) host.setAttribute('data-theme', theme || 'st');
       }
     },
-  );
-  // NAI 并发上限 → 各接入点的闸门(ComfyUI 不限并发,靠服务端队列)。
-  // 删掉的接入点不必回收闸门:没人再往那个 id 上取槽,留着的只是一个空对象。
-  watch(
-    () => settings.nai.endpoints.map(ep => [ep.id, ep.concurrency] as const),
-    pairs => {
-      for (const [id, concurrency] of pairs) setNaiConcurrency(concurrency, id);
-    },
-    { immediate: true },
   );
   return true;
 }

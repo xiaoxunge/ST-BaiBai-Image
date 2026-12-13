@@ -36,7 +36,7 @@ import {
 } from '@/floor/storage';
 import { isTagPlanning } from '@/floor/tagPlanState';
 import { formatGenerationMeta } from '@/generationMeta';
-import { activeComfyPreset, activeNaiPlan, activeOrientationLock, imageDisplayMaxHeight, settings, type ComfyKind } from '@/state/settings';
+import { activeComfyPreset, activeOrientationLock, imageDisplayMaxHeight, settings, type ComfyKind } from '@/state/settings';
 import { beginImage, failImage, finishImage, safeHistory } from '@/state/history';
 import { copyText } from '@/st/clipboard';
 import { getContext } from '@/st/context';
@@ -189,16 +189,8 @@ const phase = computed<Phase>(() => {
 
 const error = computed(() => record.value?.error ?? '');
 const queueAhead = computed(() => record.value?.queueAhead ?? null);
-/** 限流退避中(NAI 自动重试);非 null 时状态文案优先报它。 */
 const retryInfo = computed(() => record.value?.retry ?? null);
 
-const comfyActive = computed(() => settings.defaultBackend === 'comfyui');
-const naiActive = computed(() => settings.defaultBackend === 'nai');
-/**
- * 后端是否已配齐(决定给「生成图片」按钮还是配置引导)。
- * 判据在 generate.ts 的 backendStatus 里,与真正出图、与公开接口同源——
- * 曾经这里自己判一套,改了 ComfyUI 简易模式的校验就得两处同步改。
- */
 const configured = computed(() => backendStatus().configured);
 /**
  * 这条 tag 与当前方案对不上(插画 tag 遇上漫画方案、或反过来),或漫画分镜已损坏:
@@ -301,13 +293,7 @@ const barText = computed(() => {
 });
 
 /** 无图且后端未就绪时,占位区中央的配置引导。 */
-const pendingHint = computed(() => {
-  if (!comfyActive.value && !naiActive.value)
-    return '出图后端未选择,请到柏宝绘「渠道」页选择出图渠道';
-  return naiActive.value
-    ? '未配置 NAI,请到柏宝绘「渠道」页填写 API Key'
-    : '未配置 ComfyUI,请到柏宝绘「渠道」页填写工作流';
-});
+const pendingHint = computed(() => '未配置 ComfyUI,请到柏宝绘「渠道」页填写工作流或配置简易参数');
 
 async function generate(): Promise<void> {
   if (busy.value || planning.value || !canGenerate.value) return;
@@ -328,23 +314,16 @@ async function generate(): Promise<void> {
     // 深拷贝:分镜在途期间本组件可能已被重水合销毁
     comic: props.kind === 'comic' && props.layout ? (JSON.parse(JSON.stringify(props.layout)) as ComicLayout) : undefined,
   };
-  // 漫画没有 tag,历史里记人读形态的分镜,回溯时才看得出画的是哪一页
-  const historyPrompt = job.comic ? promptText.value : job.prompt;
-  // NAI 需要闸门排队 → 先显示「排队中」;ComfyUI 有服务端队列,直接进 generating
-  const { signal, token } = beginGen(slot, currentHash, naiActive.value ? 'queued' : 'generating');
-  // 历史记录 id:在 seed 确定后才登记(见下),故这里先置空,catch 里据此判断要不要收尾。
+  const historyPrompt = job.comic ? promptText.value : (job.prompt || job.nl);
+  const { signal, token } = beginGen(slot, currentHash, 'generating');
   let historyId: number | null = null;
 
   try {
-    // 发起时就确定种子(NAI 方案种子 > 0 时用固定值;否则随机),随结果落盘进 extra
-    // (entry.seed),历史翻页可查/可复用。口径在 generate.ts,与公开接口同源。
-    const seed = decideSeed(settings.defaultBackend);
-    // 历史埋点:seed 已定、请求将发,此刻登记。图片本身不进 store(dataURL 会爆内存,
-    // 且图随后就落盘进 ST 了)——只留元信息 + 楼层坐标,够回溯「这张图是怎么来的」。
+    const seed = decideSeed('comfyui');
     historyId = safeHistory(() =>
       beginImage({
-        backend: naiActive.value ? 'nai' : 'comfyui',
-        model: naiActive.value ? activeNaiPlan().model : activeComfyPreset().name,
+        backend: 'comfyui',
+        model: activeComfyPreset().name,
         prompt: historyPrompt,
         nl: job.nl,
         negative: job.negative,

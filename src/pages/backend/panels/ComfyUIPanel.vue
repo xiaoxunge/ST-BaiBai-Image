@@ -29,9 +29,12 @@ import Icon from '@/components/Icon.vue';
 import ModalMask from '@/components/ModalMask.vue';
 import {
   activeComfyPreset,
+  BUILTIN_COMFY_ILLUST_ID,
+  BUILTIN_COMFY_NL_ID,
   BUILTIN_COMFY_PROMPT_SETS,
   builtinComfyPromptSet,
   COMFY_KINDS,
+  COMFY_PROMPT_MODES,
   comfyPromptSetFor,
   comfyServerFor,
   effectiveComfyConn,
@@ -42,6 +45,7 @@ import {
   ORIENTATION_LOCKS,
   settings,
   type ComfyKind,
+  type ComfyPromptMode,
   type ComfyPromptSet,
   type ComfyServer,
   type ComfyWorkflowPreset,
@@ -55,9 +59,6 @@ const assistDraft = ref('');
 const assistResult = ref<WorkflowAssistResult | null>(null);
 /** AI 预览针对哪一套:预览期间用户可能切走或删掉,应用时按 id 回写而不是写「当前」。 */
 const assistTargetId = ref('');
-
-/** 本渠道是否为当前出图渠道;「使用此渠道」按钮与设置页选择器、页签徽标同属一个开关。 */
-const inUse = computed(() => settings.defaultBackend === 'comfyui');
 
 /**
  * 三个库共用一个删除确认框:同一时刻只会有一个待删对象。
@@ -188,7 +189,21 @@ function setKind(kind: ComfyKind) {
   const target = plan.value;
   if (target.kind === kind) return;
   target.kind = kind;
-  target.promptSetId = builtinComfyPromptSet(kind).id;
+  target.promptSetId = builtinComfyPromptSet(kind, target.promptMode).id;
+}
+
+function setPromptMode(mode: ComfyPromptMode) {
+  const target = plan.value;
+  target.promptMode = mode;
+  target.naturalLanguage = mode !== 'tag';
+  // 仅当方案当前仍使用内置提示词时自动切换对应内置包;自定义提示词原样保留
+  if (target.kind === 'illustration') {
+    if (mode === 'nl' && target.promptSetId === BUILTIN_COMFY_ILLUST_ID) {
+      target.promptSetId = BUILTIN_COMFY_NL_ID;
+    } else if (mode !== 'nl' && target.promptSetId === BUILTIN_COMFY_NL_ID) {
+      target.promptSetId = BUILTIN_COMFY_ILLUST_ID;
+    }
+  }
 }
 
 function serverLabel(server: ComfyServer): string {
@@ -240,13 +255,17 @@ const PROMPT_TABS: { value: PromptTab; label: string }[] = [
 
 // 与设置页「自定义提示词」同一组宏(条件段由 autoTag/prompt.ts 的 expandNlSections 展开)
 const NL_SECTION_MACROS = [
-  { token: '{{#nl}}', desc: '条件段开头：到 {{/nl}} 为止的内容只在开启「生成自然语言」时保留。' },
-  { token: '{{^nl}}', desc: '条件段开头：到 {{/nl}} 为止的内容只在关闭「生成自然语言」时保留。' },
+  { token: '{{#nl}}', desc: '条件段开头：到 {{/nl}} 为止的内容在「标签+自然语言」或「纯自然语言」时保留。' },
+  { token: '{{^nl}}', desc: '条件段开头：到 {{/nl}} 为止的内容只在「纯标签」时保留。' },
   { token: '{{/nl}}', desc: '条件段结尾，与 {{#nl}} 或 {{^nl}} 配对使用；不支持嵌套。' },
+  { token: '{{#nl_only}}', desc: '条件段开头：到 {{/nl_only}} 为止的内容只在「纯自然语言」时保留。' },
+  { token: '{{/nl_only}}', desc: '与 {{#nl_only}} 配对使用。' },
+  { token: '{{#tag}}', desc: '条件段开头：到 {{/tag}} 为止的内容在包含 tag 的模式（纯标签/混合）时保留。' },
+  { token: '{{/tag}}', desc: '与 {{#tag}} 配对使用。' },
 ];
 const NL_SPEC_MACRO = {
   token: '{{nl}}',
-  desc: '自然语言规范；方案开启「生成自然语言」时展开，关闭时置空。不写此宏时，开启开关会自动追加到末尾。',
+  desc: '混合模式的自然语言补充规范；仅在「标签 + 自然语言」模式展开，其它模式置空。',
 };
 
 interface PromptEditing {
@@ -291,7 +310,8 @@ function uniquePromptSetName(base: string): string {
 
 /** 空串 = 回落内置:草稿载入时展开成内置原文,方便直接在其上改。 */
 function loadPromptDraft(source: ComfyPromptSet, name: string) {
-  const builtin = builtinComfyPromptSet(source.kind);
+  const modeHint: ComfyPromptMode = source.id === BUILTIN_COMFY_NL_ID ? 'nl' : 'tag';
+  const builtin = builtinComfyPromptSet(source.kind, modeHint);
   promptDraft.name = name;
   promptDraft.spec = source.spec.trim() || builtin.spec;
   promptDraft.thinking = source.thinking.trim() || builtin.thinking;
@@ -325,7 +345,8 @@ function startNewPromptSet(kind: ComfyKind, source: ComfyPromptSet | null = null
 function forkBuiltinInEditor() {
   const e = editingPrompt.value;
   if (!e) return;
-  startNewPromptSet(e.kind, builtinComfyPromptSet(e.kind), e.planId);
+  const source = BUILTIN_COMFY_PROMPT_SETS.find(p => p.id === e.id) ?? builtinComfyPromptSet(e.kind);
+  startNewPromptSet(e.kind, source, e.planId);
 }
 
 function closePromptSet() {
@@ -588,8 +609,10 @@ function onTemplateChange(id: string) {
     positive: current.positive,
     negative,
   };
-  if (id === 'moss') setKind('comic');
-  else if (current.template === 'moss') setKind('illustration');
+  // MOSS-Image / Flux 切到插画时若当前还是纯标签，默认顺手切到纯自然语言（用户也可随时切回）
+  if (target.kind === 'illustration' && (id === 'moss' || id === 'flux') && target.promptMode === 'tag') {
+    setPromptMode('nl');
+  }
 }
 
 function addLora() {
@@ -608,19 +631,26 @@ const simpleState = computed(() => {
     : { tone: 'ok', text: '有效', detail: '' };
 });
 
-const nlHint = computed(() =>
-  plan.value.mode === 'simple'
-    ? '额外写一段自然语言描述;简易模式下优先于 tag 作为正向提示词(Flux/Anima 建议开启)'
-    : '额外写一段自然语言描述,随 %nl% 注入工作流',
-);
+const nlHint = computed(() => {
+  const mode = plan.value.promptMode;
+  if (mode === 'nl') {
+    return '纯自然语言：只输出自然语言描述，不混入 danbooru 标签（适合 MOSS-Image / Flux / Qwen-Image）';
+  }
+  if (mode === 'hybrid') {
+    return plan.value.mode === 'simple'
+      ? '标签 + 自然语言：同时生成 tag 与 nl；简易模式优先送出自然语言（适合 Anima 等双路模型）'
+      : '标签 + 自然语言：同时生成 tag（%prompt%）与自然语言（%nl%）';
+  }
+  return '纯标签：只生成 danbooru 短 tag（适合 SDXL / Pony / Illustrious）';
+});
 
 /** 药丸只显示一个词,具体原因放 title 悬浮提示,不占版面。列表摘要行也按它判「就绪」。 */
 function workflowStatus(json: string): { tone: string; text: string; detail: string } {
   if (!json.trim()) return { tone: 'muted', text: '未填写', detail: '' };
   try {
     const placeholders = getWorkflowPlaceholders(json);
-    if (!placeholders.includes('prompt')) {
-      return { tone: 'error', text: '缺 %prompt%', detail: 'JSON 有效，但缺少必需的 %prompt% 占位符' };
+    if (!placeholders.includes('prompt') && !placeholders.includes('nl')) {
+      return { tone: 'error', text: '缺正向占位符', detail: 'JSON 有效，但缺少必需的 %prompt% 或 %nl% 占位符' };
     }
     const unknown = placeholders.filter(
       name => !['prompt', 'negative_prompt', 'seed', 'nl', 'width', 'height'].includes(name),
@@ -708,13 +738,15 @@ function applyAssist() {
     const target = settings.comfyui.workflows.find(w => w.id === assistTargetId.value);
     if (!target) throw new Error('目标工作流已被删除，请重新配置');
     const placeholders = getWorkflowPlaceholders(assistDraft.value);
-    if (!placeholders.includes('prompt')) throw new Error('预览工作流缺少 %prompt% 占位符');
+    if (!placeholders.includes('prompt') && !placeholders.includes('nl')) {
+      throw new Error('预览工作流缺少 %prompt% 或 %nl% 占位符');
+    }
     target.workflow = assistDraft.value;
     const name = target.name;
     closeAssist();
     toastr.success(`已应用 AI 配置的工作流（${name}）`, '柏宝绘');
-    if (placeholders.includes('nl') && !target.naturalLanguage) {
-      toastr.info('工作流已配置 %nl%；需要时请在方案的「画面」里开启「生成自然语言」', '柏宝绘');
+    if (placeholders.includes('nl') && target.promptMode === 'tag') {
+      toastr.info('工作流已配置 %nl%；需要时请在方案的「画面」里将提示词模式切为混合或纯自然语言', '柏宝绘');
     }
   } catch (error) {
     toastr.error(errorMessage(error), '工作流无法应用');
@@ -786,15 +818,6 @@ function applyAssist() {
           >
             <Icon name="plug" :size="13" />
             {{ testing ? '连接中…' : '测试连接' }}
-          </button>
-          <span v-if="inUse" class="in-use"><Icon name="check" :size="13" /> 正在用 ComfyUI 出图</span>
-          <button
-            v-else
-            class="bbi-btn bbi-btn-sm bbi-btn-primary"
-            type="button"
-            @click="settings.defaultBackend = 'comfyui'"
-          >
-            用 ComfyUI 出图
           </button>
         </div>
       </Collapsible>
@@ -1045,14 +1068,27 @@ function applyAssist() {
                 spellcheck="false"
               />
             </label>
-            <!-- 漫画不生成自然语言(autoTagProfile 同步强制关),开关藏起来而非禁用:禁用会让人以为还能打开 -->
-            <label v-if="!isComic" class="grp-row is-clickable">
-              <span class="grp-label">
-                生成自然语言
-                <small class="grp-sub">{{ nlHint }}</small>
-              </span>
-              <input v-model="plan.naturalLanguage" type="checkbox" class="bbi-checkbox" />
-            </label>
+            <!-- 漫画不区分三种插画写法(autoTagProfile 走漫画协议),开关藏起来而非禁用 -->
+            <div v-if="!isComic" class="grp-row is-stack">
+              <div class="grp-row-head">
+                <span class="grp-label">提示词模式</span>
+                <div class="bbi-segmented seg-sm" role="radiogroup" aria-label="提示词模式">
+                  <button
+                    v-for="opt in COMFY_PROMPT_MODES"
+                    :key="opt.value"
+                    class="bbi-seg"
+                    :class="{ 'is-on': plan.promptMode === opt.value }"
+                    type="button"
+                    role="radio"
+                    :aria-checked="plan.promptMode === opt.value"
+                    @click="setPromptMode(opt.value)"
+                  >
+                    {{ opt.label }}
+                  </button>
+                </div>
+              </div>
+              <small class="grp-sub">{{ nlHint }}</small>
+            </div>
           </div>
           <p class="grp-foot">「自动」由 AI 按画面定横竖;锁定后这套方案每张都按该方向出,AI 也按此构图。</p>
           <datalist id="comfy-portrait-presets">
